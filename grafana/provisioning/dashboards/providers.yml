@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Credit Risk
+    orgId: 1
+    folder: Credit Risk
+    type: file
+    disableDeletion: true
+    editable: false
+    options:
+      path: /var/lib/grafana/dashboards

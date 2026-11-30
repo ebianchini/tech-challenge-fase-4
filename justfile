@@ -1,0 +1,50 @@
+default:
+    @just --list
+
+sync:
+    uv sync --all-groups
+
+lock-check:
+    uv lock --check
+
+test:
+    uv run pytest
+
+lint:
+    uv run ruff check
+
+format:
+    uv run ruff format
+
+api:
+    uv run uvicorn credit_risk.api.app:app --host 0.0.0.0 --reload
+
+validate-data:
+    uv run --group training credit-risk validate-data
+
+train:
+    uv run --group training credit-risk train
+
+simulate-drift:
+    uv run --group training credit-risk simulate-drift
+
+detect-drift:
+    uv run --group training credit-risk detect-drift
+
+report-drift:
+    uv run --group training credit-risk report-drift
+
+dvc-status:
+    uv run --group training dvc status
+
+services-up:
+    docker compose up -d
+
+services-up-linux-metrics:
+    docker compose --profile linux-metrics up -d
+
+services-status:
+    docker compose ps
+
+services-down:
+    docker compose down

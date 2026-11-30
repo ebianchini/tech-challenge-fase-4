@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local project state and generated artifacts
+.dvc/config.local
+.dvc/tmp/
+data/reference/
+data/holdout/
+data/simulated/
+models/
+reports/
+logs/*
+!logs/.gitkeep
+mlruns/
