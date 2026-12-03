@@ -1,0 +1,43 @@
+[project]
+name = "credit-risk"
+version = "0.1.0"
+description = "Credit scoring reliability and observability project"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.165.0",
+    "onnxruntime>=1.32.0",
+    "prometheus-client>=0.26.0",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+credit-risk = "credit_risk.training.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.11,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.17.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+]
+training = [
+    "dvc>=3.67.1",
+    "evidently>=0.7.23",
+    "mlflow>=3.18.0",
+    "pandas>=3.1.2",
+    "pandera[pandas]>=0.36.0",
+    "scikit-learn>=1.9.1",
+    "skl2onnx>=1.20.0",
+]
