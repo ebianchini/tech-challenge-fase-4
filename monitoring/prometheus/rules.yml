@@ -1,0 +1,11 @@
+groups:
+  - name: credit-risk-pipeline
+    rules:
+      - alert: CreditRiskIngestaoFalhou
+        expr: credit_risk_pipeline_last_success{job="pipeline-exporter",stage=~"validate_source|validate_contract"} == 0
+        annotations:
+          summary: "Falha na última tentativa de ingestão ou validação de contrato."
+      - alert: CreditRiskFonteBatchIndisponivel
+        expr: credit_risk_exporter_source_up{job="pipeline-exporter"} == 0
+        annotations:
+          summary: "O exporter encontrou uma falha no último ciclo de ingestão da fonte batch."

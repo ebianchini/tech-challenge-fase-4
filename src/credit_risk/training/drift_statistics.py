@@ -7,7 +7,10 @@ from scipy.stats import chi2_contingency, ks_2samp
 from credit_risk.training.artifacts import PipelineError
 from credit_risk.training.contracts import FEATURES
 
-PSI_METHOD = "Unique reference deciles, infinite outer edges, 0.5 pseudocount in each bin"
+PSI_METHOD = (
+    "Unique reference deciles with infinite outer edges, or below/equal/above a constant "
+    "reference value. Add 0.5 in each bin before normalizing."
+)
 
 
 def paired_permutation(old: np.ndarray, new: np.ndarray, config: dict, *, ordered: bool) -> dict:
@@ -40,9 +43,16 @@ def paired_permutation(old: np.ndarray, new: np.ndarray, config: dict, *, ordere
 
 def numeric_test(old: np.ndarray, new: np.ndarray, config: dict, *, paired: bool) -> dict:
     edges = np.unique(np.quantile(old, np.arange(1, 10) / 10))
-    bins = np.r_[-np.inf, edges, np.inf]
-    ref_counts = np.histogram(old, bins=bins)[0]
-    cur_counts = np.histogram(new, bins=bins)[0]
+    if old.min() == old.max():
+        value = old[0]
+        ref_counts = np.array([0, len(old), 0])
+        cur_counts = np.array([(new < value).sum(), (new == value).sum(), (new > value).sum()])
+        binning = "below_equal_above_reference_value"
+    else:
+        bins = np.r_[-np.inf, edges, np.inf]
+        ref_counts = np.histogram(old, bins=bins)[0]
+        cur_counts = np.histogram(new, bins=bins)[0]
+        binning = "reference_deciles"
     expected = (ref_counts + 0.5) / (len(old) + len(ref_counts) * 0.5)
     actual = (cur_counts + 0.5) / (len(new) + len(cur_counts) * 0.5)
     if paired:
@@ -57,6 +67,7 @@ def numeric_test(old: np.ndarray, new: np.ndarray, config: dict, *, paired: bool
     return {
         **test,
         "psi": float(np.sum((actual - expected) * np.log(actual / expected))),
+        "psi_binning": binning,
         "psi_reference_edges": edges.tolist(),
         "reference_counts": ref_counts.tolist(),
         "current_counts": cur_counts.tolist(),

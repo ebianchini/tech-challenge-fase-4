@@ -11,9 +11,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from time import perf_counter
 from uuid import uuid4
 
@@ -58,6 +59,13 @@ SCORING_ERRORS = ("invalid_features", "invalid_probability", "inference_failed")
 INFERENCE_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
 SCENARIOS = ("data", "concept")
 CHECK_RESULTS = ("stable", "exploratory_signal", "reviewed_signal")
+DRIFT_PERIODS = ("T0", "T1", "T2")
+DRIFT_TREND_MAXIMA = {
+    "default_prevalence": 1,
+    "unemployed_fraction": 1,
+    "pr_auc": 1,
+    "income_psi_max": 2**53,
+}
 EVENT_LIMIT = 16_384
 DEFAULT_EVENTS = Path("logs/batch")
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -77,10 +85,24 @@ class Observation:
     scoring: Counter = field(default_factory=Counter)
     inference: dict = field(default_factory=dict)
     drift: dict = field(default_factory=dict)
+    drift_trend: dict = field(default_factory=dict)
     model_version: str | None = None
 
 
 current: ContextVar[Observation | None] = ContextVar("batch_observation", default=None)
+_timestamp_lock = Lock()
+_last_timestamp: datetime | None = None
+
+
+def completion_timestamp() -> str:
+    global _last_timestamp
+    with _timestamp_lock:
+        timestamp = datetime.now(UTC)
+        # Several completions can fall within one tick of the host wall clock.
+        if _last_timestamp is not None and timestamp <= _last_timestamp:
+            timestamp = _last_timestamp + timedelta(microseconds=1)
+        _last_timestamp = timestamp
+    return timestamp.isoformat(timespec="microseconds")
 
 
 def record_rows(rows: int) -> None:
@@ -114,9 +136,13 @@ def record_inference(version: str, seconds: float) -> None:
         summary["buckets"][bisect_left(INFERENCE_BUCKETS, seconds)] += 1
 
 
-def record_drift(scenario: str, checks: Counter) -> None:
+def record_drift(
+    scenario: str, checks: Counter, *, trend: dict[str, dict[str, float]] | None = None
+) -> None:
     if (observation := current.get()) is not None:
         observation.drift[scenario] = dict(checks)
+        if trend is not None:
+            observation.drift_trend[scenario] = trend
 
 
 def record_model(version: str) -> None:
@@ -154,11 +180,31 @@ def inference_valid(values: object) -> bool:
     return True
 
 
+def drift_trend_valid(trend: object) -> bool:
+    if not isinstance(trend, dict) or not trend or not set(trend).issubset(SCENARIOS):
+        return False
+    for periods in trend.values():
+        if not isinstance(periods, dict) or set(periods) != set(DRIFT_PERIODS):
+            return False
+        for metrics in periods.values():
+            if not isinstance(metrics, dict) or set(metrics) != set(DRIFT_TREND_MAXIMA):
+                return False
+            for name, value in metrics.items():
+                if type(value) not in (int, float) or not 0 <= value <= DRIFT_TREND_MAXIMA[name]:
+                    return False
+    return True
+
+
 def decode_event(payload: bytes, event_id: str) -> dict:
     if len(payload) > EVENT_LIMIT or not EVENT_ID.fullmatch(event_id):
         raise ValueError("Invalid batch event size or identifier")
-    event = json.loads(payload)
-    if not isinstance(event, dict) or set(event) != {
+    try:
+        event = json.loads(payload)
+    except RecursionError:
+        raise ValueError("Invalid batch event nesting") from None
+    if not isinstance(event, dict):
+        raise TypeError("Batch events must be JSON objects")
+    fields = {
         "schema",
         "event",
         "event_id",
@@ -174,14 +220,17 @@ def decode_event(payload: bytes, event_id: str) -> dict:
         "inference",
         "drift",
         "model_version",
-    }:
+    }
+    if event.get("schema") == 2:
+        fields.add("drift_trend")
+    if set(event) != fields:
         raise ValueError("Invalid batch event fields")
     duration = event["duration_seconds"]
     timestamp = datetime.fromisoformat(event["timestamp"])
     rows = event["rows"]
     if (
         type(event["schema"]) is not int
-        or event["schema"] != 1
+        or event["schema"] not in (1, 2)
         or event["event"] != "pipeline_stage"
         or event["event_id"] != event_id
         or event["stage"] not in STAGES
@@ -204,6 +253,15 @@ def decode_event(payload: bytes, event_id: str) -> dict:
         or not isinstance(event["drift"], dict)
         or not set(event["drift"]).issubset(SCENARIOS)
         or any(not counts_valid(checks, CHECK_RESULTS) for checks in event["drift"].values())
+        or (
+            event["schema"] == 2
+            and (
+                event["stage"] != "generate_drift_reports"
+                or event["status"] != "success"
+                or not drift_trend_valid(event["drift_trend"])
+                or not set(event["drift_trend"]).issubset(event["drift"])
+            )
+        )
     ):
         raise ValueError("Invalid batch event values")
     return event
@@ -219,7 +277,7 @@ def _emit(
         "schema": 1,
         "event": "pipeline_stage",
         "event_id": event_id,
-        "timestamp": datetime.now(UTC).isoformat(timespec="microseconds"),
+        "timestamp": completion_timestamp(),
         "stage": stage,
         "status": status,
         "origin": "airflow" if os.getenv("CREDIT_RISK_EVENT_ORIGIN") == "airflow" else "host",
@@ -236,6 +294,8 @@ def _emit(
         "drift": observation.drift,
         "model_version": observation.model_version,
     }
+    if status == "success" and observation.drift_trend:
+        event.update(schema=2, drift_trend=observation.drift_trend)
     payload = (json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n").encode()
     decode_event(payload, event_id)
     directory = events_path()

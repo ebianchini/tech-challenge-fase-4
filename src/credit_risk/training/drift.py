@@ -7,7 +7,7 @@ from html import escape
 import numpy as np
 import pandas as pd
 from evidently import DataDefinition, Dataset, Report
-from evidently.presets import DataSummaryPreset
+from evidently.metrics import MeanValue, RowCount, UniqueValueCount
 
 from credit_risk.monitoring.events import record_drift, record_rows
 from credit_risk.training.artifacts import PipelineError, sha256, write_bytes
@@ -25,6 +25,10 @@ from credit_risk.training.drift_statistics import PSI_METHOD, compare
 
 SCORE = "default_probability"
 INJECTED = {"data": (*INCOMES, "employment_status"), "concept": (TARGET,)}
+EVIDENTLY_ID = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b"
+    r"|metric_[0-9a-f]{32}\b"
+)
 
 
 def score_summary(frame: pd.DataFrame, scores: np.ndarray, threshold: float) -> dict:
@@ -102,6 +106,22 @@ def operational_review(comparison: dict, pr_auc_drop: float, policy: dict) -> di
     }
 
 
+def render_evidently_report(current: Dataset, reference: Dataset, categories: list[str]) -> str:
+    # Use the reviewed project tests for signals and Evidently for distribution plots.
+    metrics = [
+        RowCount(tests=[]),
+        *(MeanValue(column=name, tests=[]) for name in NUMERIC_FEATURES),
+        *(UniqueValueCount(column=name, tests=[]) for name in categories),
+    ]
+    report = Report(metrics).run(current, reference).get_html_str(as_iframe=False)
+    identifiers = {}
+    # Evidently generates dashboard and widget IDs on every render. Keep each reference
+    # to the same widget consistent without changing the shared renderer's random state.
+    return EVIDENTLY_ID.sub(
+        lambda match: identifiers.setdefault(match[0], f"evidently_{len(identifiers)}"), report
+    )
+
+
 def generate_reports(run: DriftRun) -> None:
     partitions = run.baseline.partitions()
     model = run.baseline.models()["logistic"]
@@ -115,7 +135,8 @@ def generate_reports(run: DriftRun) -> None:
         reference = scoring_view(partitions["train"], model, categories, run.model)
         views = {}
         for period, manifest, snapshot in verified_snapshots(run, partitions["test"], scenario):
-            if scores["results"][period]["snapshot_sha256"] != manifest["snapshot_sha256"]:
+            result = scores["results"][period]
+            if any(result[key] != manifest[key] for key in ("snapshot_sha256", "label_origin")):
                 raise PipelineError(
                     f"Drift scores refer to a different snapshot ({scenario}/{period})"
                 )
@@ -131,13 +152,20 @@ def generate_reports(run: DriftRun) -> None:
         }
         files = {}
         check_counts = Counter()
+        # Score distributions appear as fixed-bin counts in the summary without passing
+        # individual scores to Evidently's plots.
         definition = DataDefinition(
-            numerical_columns=[*NUMERIC_FEATURES, SCORE], categorical_columns=categories
+            numerical_columns=list(NUMERIC_FEATURES), categorical_columns=categories
         )
+        plot_columns = [*NUMERIC_FEATURES, *categories]
+        plot_references = {
+            label: Dataset.from_pandas(ref[plot_columns], data_definition=definition)
+            for label, ref in references.items()
+        }
         origin_auc = scores["results"]["T0"]["evaluation"]["metrics"]["pr_auc"]
         for period in PERIODS[1:]:
-            current = Dataset.from_pandas(views[period], data_definition=definition)
-            for label, ref in references.items():
+            current = Dataset.from_pandas(views[period][plot_columns], data_definition=definition)
+            for label, plot_reference in plot_references.items():
                 comparison = comparisons[period][label]
                 comparison["operational_review"] = operational_review(
                     comparison,
@@ -151,16 +179,12 @@ def generate_reports(run: DriftRun) -> None:
                     check_counts["exploratory_signal"] += 1
                 else:
                     check_counts["stable"] += 1
-                result = Report([DataSummaryPreset()]).run(
-                    current,
-                    Dataset.from_pandas(ref, data_definition=definition),
-                )
                 history = {p: comparisons[p][label] for p in PERIODS}
                 banner = report_summary(run, scenario, period, label, history, scores)
                 html, count = re.subn(
                     r"(<body\b[^>]*>)",
                     lambda match, banner=banner: match[0] + banner,
-                    result.get_html_str(as_iframe=False),
+                    render_evidently_report(current, plot_reference, categories),
                     count=1,
                     flags=re.IGNORECASE,
                 )
@@ -190,7 +214,18 @@ def generate_reports(run: DriftRun) -> None:
                 "reports_sha256": files,
             },
         )
-        record_drift(scenario, check_counts)
+        trend = {
+            period: {
+                "default_prevalence": result["default_prevalence"],
+                "unemployed_fraction": result["unemployed_fraction"],
+                "pr_auc": result["evaluation"]["metrics"]["pr_auc"],
+                "income_psi_max": max(
+                    comparisons[period]["T0"]["tests"][name]["psi"] for name in INCOMES
+                ),
+            }
+            for period, result in scores["results"].items()
+        }
+        record_drift(scenario, check_counts, trend=trend)
 
 
 def display(value) -> str:
@@ -205,7 +240,16 @@ def report_summary(
 
     comparison = history[period]
     test_rows = [
-        row("Coluna", "Método", "Estatística", "PSI", "p bruto", "p Holm", "Sinal exploratório")
+        row(
+            "Coluna",
+            "Método",
+            "Estatística",
+            "PSI",
+            "V de Cramér",
+            "p bruto",
+            "p Holm",
+            "Sinal exploratório",
+        )
     ]
     statistical_trend = [row("Coluna", "Medida", *PERIODS)]
     for name, test in comparison["tests"].items():
@@ -215,11 +259,12 @@ def report_summary(
                 test["method"],
                 display(test["statistic"]),
                 display(test.get("psi")),
+                display(test.get("cramers_v")),
                 display(test["p_value"]),
                 display(test.get("holm_p_value")),
                 "sim"
                 if test.get("exploratory_signal")
-                else ("—" if test["p_value"] is None else "não"),
+                else (test.get("unavailable", "—") if test["p_value"] is None else "não"),
             )
         )
         for measure, title in (("statistic", test["method"]), ("psi", "PSI")):
@@ -262,15 +307,35 @@ def report_summary(
         )
     )
     review_status = comparison["operational_review"]["status"]
+    levels = [value / 100 for value in run.config[f"{scenario}_basis_points"]]
+    if scenario == "data":
+        intensities = (
+            f"Em T1 e T2, as rendas aumentam {levels[0]:g}% e {levels[1]:g}% e o desemprego "
+            f"aumenta {levels[0]:g} e {levels[1]:g} pontos percentuais."
+        )
+    else:
+        intensities = (
+            f"Em T1 e T2, a inadimplência aumenta {levels[0]:g} e {levels[1]:g} pontos percentuais."
+        )
     return (
         '<section lang="pt-BR" style="font:15px system-ui;padding:24px;overflow:auto">'
         f"<h1>{'Data' if scenario == 'data' else 'Concept'} Drift · {period} vs {label}</h1>"
         f"<p>{LIMITATION} Colunas alteradas pelo experimento: {', '.join(INJECTED[scenario])}.</p>"
         f"<p>Execução <code>{run.execution}</code> · seed {run.config['seed']} · "
         f"{comparison['reference_rows']} registros de referência e {comparison['current_rows']} comparados.</p>"
+        "<details><summary>Linhagem e parâmetros</summary>"
+        f"<p>Fonte <code>{run.lineage['source']['sha256']}</code><br>"
+        f"Código <code>{run.lineage['code']['training_source_sha256']}</code><br>"
+        f"Split <code>{run.lineage['split_sha256']}</code><br>"
+        f"Modelo <code>{run.model}</code></p>"
+        f"<p>{intensities} "
+        f"Teste pareado com {run.config['paired_resamples']} permutações por comparação.</p></details>"
         f"<p>Holm sobre {comparison['tested_columns']} testes nesta comparação, "
         f"α exploratório de {run.config['exploratory_alpha']}. Política operacional: {review_status}.</p>"
         f"<h2>Comparação estatística</h2><table border=1>{''.join(test_rows)}</table>"
+        "<p>O PSI usa decis únicos da referência, faixas externas abertas e suavização de 0,5 "
+        "por faixa. Para referência constante, as faixas separam valores abaixo, iguais e acima. "
+        "O arquivo tests.json inclui os limites e as contagens de cada comparação.</p>"
         f"<h2>Tendência das estatísticas por coluna</h2><table border=1>{''.join(statistical_trend)}</table>"
         f"<h2>Tendência T0–T1–T2</h2><table border=1>{''.join(trend)}</table>"
         "<p>Rótulos synthetic_unobserved foram alterados pelo experimento. As métricas usam o limiar diagnóstico do baseline.</p>"

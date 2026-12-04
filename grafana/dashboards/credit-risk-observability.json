@@ -2,7 +2,7 @@
   "uid": "credit-risk-observability",
   "title": "Credit Risk · Observabilidade",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "timezone": "browser",
   "refresh": "30s",
   "tags": [
@@ -31,7 +31,7 @@
       "id": 2,
       "type": "timeseries",
       "title": "Disponibilidade do scrape",
-      "description": "1 indica que o Prometheus conseguiu consultar o alvo.",
+      "description": "1 indica que o Prometheus conseguiu consultar o alvo. A coleta de contêineres é exibida na seção de infraestrutura.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -60,7 +60,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "up",
+          "expr": "up{job!=\"cadvisor\"}",
           "legendFormat": "{{job}}"
         }
       ]
@@ -377,7 +377,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "credit_risk_data_contract_failures_total > 0",
+          "expr": "credit_risk_data_contract_failures_total",
           "legendFormat": "{{rule}}"
         }
       ]
@@ -421,13 +421,41 @@
       ]
     },
     {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Alertas de ingestão e coleta",
+      "description": "Incidentes ativos na validação de fonte ou contrato e na coleta de eventos batch.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 37,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ALERTS{alertname=\"CreditRiskIngestaoFalhou\",alertstate=\"firing\"}",
+          "legendFormat": "Validação · {{stage}}"
+        },
+        {
+          "refId": "B",
+          "expr": "ALERTS{alertname=\"CreditRiskFonteBatchIndisponivel\",alertstate=\"firing\"}",
+          "legendFormat": "Coleta batch · {{source}}"
+        }
+      ]
+    },
+    {
       "id": 13,
       "type": "row",
       "title": "Modelo e drift",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 37,
+        "y": 44,
         "w": 24,
         "h": 1
       },
@@ -444,7 +472,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 38,
+        "y": 45,
         "w": 12,
         "h": 7
       },
@@ -482,7 +510,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 38,
+        "y": 45,
         "w": 12,
         "h": 7
       },
@@ -520,7 +548,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 45,
+        "y": 52,
         "w": 12,
         "h": 7
       },
@@ -558,7 +586,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 45,
+        "y": 52,
         "w": 12,
         "h": 7
       },
@@ -586,13 +614,221 @@
       ]
     },
     {
+      "id": 27,
+      "type": "row",
+      "title": "Tendência sintética T0–T1–T2",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 59,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 28,
+      "type": "bargauge",
+      "title": "Prevalência de inadimplência",
+      "description": "Fração de rótulos de inadimplência em cada snapshot. Os rótulos alterados no Concept Drift são sintéticos. Último relatório concluído.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 60,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": false,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "credit_risk_drift_default_prevalence",
+          "legendFormat": "{{scenario}} · {{period}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "bargauge",
+      "title": "Área sob a curva precisão–recall",
+      "description": "Área calculada como average precision para a classe de inadimplência nos snapshots simulados. Último relatório concluído.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 60,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": false,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "credit_risk_drift_pr_auc",
+          "legendFormat": "{{scenario}} · {{period}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "bargauge",
+      "title": "Fração de desempregados",
+      "description": "Fração dos registros cuja categoria de emprego é Unemployed. Último relatório concluído.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 68,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": false,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "credit_risk_drift_unemployed_fraction",
+          "legendFormat": "{{scenario}} · {{period}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "bargauge",
+      "title": "PSI máximo das rendas",
+      "description": "Maior PSI entre as rendas anuais e mensais, calculado em relação a T0 para cada cenário. Último relatório concluído.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 68,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": false,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "credit_risk_drift_income_psi_max",
+          "legendFormat": "{{scenario}} · {{period}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
       "id": 18,
       "type": "row",
       "title": "Infraestrutura Linux",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 52,
+        "y": 76,
         "w": 24,
         "h": 1
       },
@@ -609,7 +845,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 53,
+        "y": 77,
         "w": 12,
         "h": 7
       },
@@ -647,7 +883,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 53,
+        "y": 77,
         "w": 12,
         "h": 7
       },
@@ -685,7 +921,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 60,
+        "y": 84,
         "w": 12,
         "h": 7
       },
@@ -723,7 +959,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 60,
+        "y": 84,
         "w": 12,
         "h": 7
       },
@@ -757,7 +993,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 67,
+        "y": 91,
         "w": 24,
         "h": 1
       },
@@ -773,7 +1009,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 68,
+        "y": 92,
         "w": 24,
         "h": 5
       },
@@ -797,7 +1033,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 73,
+        "y": 97,
         "w": 24,
         "h": 12
       },

@@ -212,7 +212,11 @@ class PipelineRun:
         verify_splits(frame, positions)
         return {name: frame.iloc[indices].copy() for name, indices in positions.items()}
 
+    def _split_fingerprint(self) -> str:
+        return sha256(json_bytes(self.load("splits.json")["positions"]))
+
     def fit(self) -> None:
+        split_fingerprint = self._split_fingerprint()
         train = self.partitions()["train"]
         models = fit_models(
             train[list(FEATURES)],
@@ -233,6 +237,7 @@ class PipelineRun:
             "fit/models.json",
             {
                 "models": fingerprints,
+                "split_sha256": split_fingerprint,
                 "bundle_sha256": sha256(bundle.getvalue()),
                 "classifiers": {
                     name: model.named_steps["classifier"].get_params(deep=False)
@@ -247,6 +252,8 @@ class PipelineRun:
     def model_bundle(self) -> tuple[dict, bytes]:
         self.load("contract.json")
         manifest = self.load("fit/models.json")
+        if manifest.get("split_sha256") != self._split_fingerprint():
+            raise PipelineError("Model bundle belongs to a different split")
         bundle = (self.output / "fit/pipelines.zip").read_bytes()
         if sha256(bundle) != manifest["bundle_sha256"]:
             raise PipelineError("Model bundle fingerprint mismatch")
@@ -267,7 +274,8 @@ class PipelineRun:
     def evaluate(self) -> None:
         partitions = self.partitions()
         models = self.models()
-        fingerprints = self.load("fit/models.json")["models"]
+        manifest = self.load("fit/models.json")
+        fingerprints = manifest["models"]
         threshold = self.params["evaluation_threshold"]
         scores = {
             split: {
@@ -287,6 +295,7 @@ class PipelineRun:
             {
                 "results": scores,
                 "models": fingerprints,
+                "split_sha256": manifest["split_sha256"],
                 "evaluation_threshold": threshold,
                 "threshold_purpose": "offline_diagnostic_only",
                 "pr_auc_method": "trapezoidal_precision_recall_curve",
@@ -299,3 +308,11 @@ class PipelineRun:
             },
         )
         record_rows(len(partitions["validation"]) + len(partitions["test"]))
+
+    def load_evaluation(self, model_manifest: dict) -> dict:
+        evaluation = self.load("evaluation.json")
+        if evaluation["models"] != model_manifest["models"]:
+            raise PipelineError("Evaluation refers to a different model artifact")
+        if evaluation.get("split_sha256") != model_manifest["split_sha256"]:
+            raise PipelineError("Evaluation belongs to a different split")
+        return evaluation

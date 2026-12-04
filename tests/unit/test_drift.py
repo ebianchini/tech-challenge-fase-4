@@ -1,13 +1,24 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
+from evidently import DataDefinition, Dataset
 from scipy.stats import ks_2samp
 
 from credit_risk.training.artifacts import PipelineError, write_json
-from credit_risk.training.drift_scenarios import load_config, period_plans
-from credit_risk.training.drift_statistics import compare, paired_permutation
+from credit_risk.training.contracts import NUMERIC_FEATURES
+from credit_risk.training.drift import render_evidently_report
+from credit_risk.training.drift_scenarios import (
+    frame_hash,
+    load_config,
+    period_plans,
+    snapshot,
+    snapshot_metadata,
+    verified_snapshots,
+)
+from credit_risk.training.drift_statistics import compare, numeric_test, paired_permutation
 
 CONFIG = Path("drift.json")
 
@@ -60,3 +71,51 @@ def test_paired_ks_matches_empirical_statistic_and_holm_adjusts_signals() -> Non
     assert sum(income["reference_counts"]) == sum(income["current_counts"]) == 40
     with pytest.raises(PipelineError, match="same positions"):
         compare(ref, current.iloc[::-1], ["loan_purpose"], config, paired=True)
+
+
+def test_constant_psi_reference_detects_shifts_both_ways() -> None:
+    old = np.full(40, 10.0)
+    new = np.repeat([9.0, 10.0, 11.0], [10, 20, 10])
+    test = numeric_test(old, new, load_config(CONFIG), paired=True)
+
+    assert test["psi_reference_edges"] == [10.0]
+    assert test["reference_counts"] == [0, 40, 0]
+    assert test["current_counts"] == [10, 20, 10]
+    assert test["psi"] > 0
+    assert numeric_test(old, old, load_config(CONFIG), paired=True)["psi"] == 0
+
+
+def test_concept_manifest_cannot_present_synthetic_labels_as_source() -> None:
+    holdout = pd.DataFrame({"loan_paid_back": [1] * 120})
+    config = load_config(CONFIG)
+    manifests = {}
+    for period, plan in period_plans(holdout, "concept", config).items():
+        frame = snapshot(holdout, "concept", plan)
+        manifests[f"concept/manifests/{period}.json"] = {
+            **snapshot_metadata(frame, "concept", period),
+            "holdout_sha256": frame_hash(holdout),
+            "transformation": plan,
+        }
+    manifests["concept/manifests/T1.json"]["label_origin"] = "source_holdout"
+    run = SimpleNamespace(config=config, load=manifests.__getitem__)
+
+    with pytest.raises(PipelineError, match="concept/T1"):
+        list(verified_snapshots(run, holdout, "concept"))
+
+
+def test_evidently_html_is_reproducible_with_single_category() -> None:
+    categories = ["employment_status"]
+    schema = DataDefinition(
+        numerical_columns=list(NUMERIC_FEATURES), categorical_columns=categories
+    )
+    reference = pd.DataFrame({name: [1.0, 2.0, 3.0] for name in NUMERIC_FEATURES})
+    reference["employment_status"] = "Employed"
+    current = reference.assign(annual_income=[1.1, 2.2, 3.3])
+    reference = Dataset.from_pandas(reference, data_definition=schema)
+    current = Dataset.from_pandas(current, data_definition=schema)
+
+    report = render_evidently_report(current, reference, categories)
+
+    assert report == render_evidently_report(current, reference, categories)
+    assert 'id="root_evidently_' in report
+    assert "annual_income" in report and "employment_status" in report

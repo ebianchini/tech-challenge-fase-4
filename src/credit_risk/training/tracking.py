@@ -20,12 +20,9 @@ LOCAL_TRACKING = Path(".mlflow")
 
 
 def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | None" = None) -> str:
-    run.load("contract.json")
-    evaluation = run.load("evaluation.json")
     manifest, _ = run.model_bundle()
+    evaluation = run.load_evaluation(manifest)
     models = manifest["models"]
-    if models != evaluation["models"]:
-        raise PipelineError("Evaluation refers to a different model artifact")
     files = [
         "contract.json",
         "profile.json",
@@ -46,6 +43,7 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | No
             {
                 "execution": run.execution,
                 "models": models,
+                "split_sha256": manifest["split_sha256"],
                 "metrics": metrics,
                 "drift": False,
             }
@@ -83,6 +81,7 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | No
                     "dvc_pointer": run.lineage["source"]["dvc_pointer"]
                     or "unversioned_alternate_input",
                     "schema_version": run.lineage["schema"]["version"],
+                    "split_sha256": manifest["split_sha256"],
                     "training_source_sha256": run.lineage["code"]["training_source_sha256"],
                     "git_commit": run.lineage["git_commit"] or "unavailable",
                     "model_fingerprint": models["logistic"],
@@ -111,7 +110,12 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | No
                 client.log_artifact(run_id, str(run.output / artifact), artifact_path=parent)
             client.set_terminated(run_id)
 
-        receipt = {"mlflow_run_id": run_id, "publication_key": key, "models": models}
+        receipt = {
+            "mlflow_run_id": run_id,
+            "publication_key": key,
+            "models": models,
+            "split_sha256": manifest["split_sha256"],
+        }
         run.save("publication.json", receipt)
         if drift is not None:
             publish_drift(client, record, drift, receipt)
@@ -121,7 +125,10 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | No
 def publish_drift(client: MlflowClient, record, drift: "DriftRun", baseline_receipt: dict) -> None:
     from credit_risk.training.drift_scenarios import PERIODS, SCENARIOS
 
-    if drift.model != baseline_receipt["models"]["logistic"]:
+    if (
+        drift.model != baseline_receipt["models"]["logistic"]
+        or drift.lineage["split_sha256"] != baseline_receipt["split_sha256"]
+    ):
         raise PipelineError("Drift reports belong to a different baseline run")
 
     metrics = {}

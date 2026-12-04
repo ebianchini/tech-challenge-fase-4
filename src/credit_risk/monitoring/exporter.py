@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sqlite3
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
@@ -29,6 +30,12 @@ from credit_risk.monitoring.events import (
 from credit_risk.monitoring.s3_events import S3Events
 
 DURATION_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1200)
+TREND_METRICS = {
+    "default_prevalence": "Default label fraction in the latest synthetic drift analysis.",
+    "unemployed_fraction": "Unemployed row fraction in the latest synthetic drift analysis.",
+    "pr_auc": "Default PR-AUC in the latest synthetic drift analysis.",
+    "income_psi_max": "Largest income PSI relative to T0 in the latest synthetic drift analysis.",
+}
 
 
 class EventStore:
@@ -46,16 +53,24 @@ class EventStore:
     def refresh(self, remote: S3Events | None = None) -> dict[str, bool]:
         with closing(sqlite3.connect(self.database)) as connection:
             seen = {row[0] for row in connection.execute("SELECT event_id FROM events")}
-            health = {"local": self.directory.is_dir()}
-            for path in self.directory.glob("*.jsonl"):
-                if path.stem not in seen and EVENT_ID.fullmatch(path.stem):
+            health = {"local": True}
+            try:
+                for path in self.directory.iterdir():
+                    if (
+                        path.suffix.lower() != ".jsonl"
+                        or path.stem in seen
+                        or not EVENT_ID.fullmatch(path.stem)
+                    ):
+                        continue
                     try:
                         with path.open("rb") as stream:
                             self._insert(connection, path.stem, stream.read(EVENT_LIMIT + 1))
-                    except (OSError, ValueError, TypeError):
+                    except (OSError, TypeError, ValueError):
                         health["local"] = False
                     else:
                         seen.add(path.stem)
+            except OSError:
+                health["local"] = False
             if remote is not None:
                 health["s3"] = True
                 try:
@@ -63,7 +78,7 @@ class EventStore:
                         if event_id not in seen:
                             try:
                                 self._insert(connection, event_id, remote.read(event_id))
-                            except (ValueError, TypeError):
+                            except (TypeError, ValueError):
                                 health["s3"] = False
                             else:
                                 seen.add(event_id)
@@ -92,16 +107,21 @@ class BatchCollector:
 
     def collect(self):
         runs, rows, rules, scoring, drift = (Counter() for _ in range(5))
-        durations = defaultdict(list)
+        duration_times = defaultdict(float)
+        duration_buckets = defaultdict(Counter)
         latest = {}
         model = None
+        trend = None
         inference_times = defaultdict(float)
         inference_buckets = defaultdict(Counter)
         for event in self.store.events():
             stage, status = event["stage"], event["status"]
             timestamp = datetime.fromisoformat(event["timestamp"]).timestamp()
+            order = (timestamp, event["event_id"])
             runs[stage, status] += 1
-            durations[stage].append(event["duration_seconds"])
+            duration = event["duration_seconds"]
+            duration_times[stage] += duration
+            duration_buckets[stage][bisect_left(DURATION_BUCKETS, duration)] += 1
             for kind, count in event["rows"].items():
                 rows[stage, kind] += count
             rules.update(event["contract"])
@@ -112,10 +132,12 @@ class BatchCollector:
             for scenario, checks in event["drift"].items():
                 for result, count in checks.items():
                     drift[scenario, scenario, result] += count
-            if stage not in latest or timestamp > latest[stage][0]:
-                latest[stage] = (timestamp, status == "success")
-            if event["model_version"] and (model is None or timestamp > model[0]):
-                model = (timestamp, event["model_version"])
+            if "drift_trend" in event and (trend is None or order > trend[0]):
+                trend = (order, event["drift_trend"])
+            if stage not in latest or order > latest[stage][0]:
+                latest[stage] = (order, status == "success")
+            if event["model_version"] and (model is None or order > model[0]):
+                model = (order, event["model_version"])
 
         yield counter("pipeline_runs", "Completed batch stage attempts.", ["stage", "status"], runs)
         yield counter(
@@ -148,17 +170,25 @@ class BatchCollector:
             ["scenario", "drift_type"],
             {(s, s): 0 for s in SCENARIOS},
         )
+        if trend is not None:
+            for name, help_text in TREND_METRICS.items():
+                metric = GaugeMetricFamily(
+                    f"credit_risk_drift_{name}", help_text, labels=["scenario", "period"]
+                )
+                for scenario, periods in trend[1].items():
+                    for period, values in periods.items():
+                        metric.add_metric([scenario, period], values[name])
+                yield metric
 
         latency = HistogramMetricFamily(
             "credit_risk_pipeline_duration_seconds",
             "Batch stage wall time in seconds.",
             labels=["stage"],
         )
-        for stage, values in durations.items():
-            buckets = [
-                (str(bound), sum(value <= bound for value in values)) for bound in DURATION_BUCKETS
-            ]
-            latency.add_metric([stage], [*buckets, ("+Inf", len(values))], sum(values))
+        for stage, counts in duration_buckets.items():
+            latency.add_metric(
+                [stage], histogram_buckets(DURATION_BUCKETS, counts), duration_times[stage]
+            )
         yield latency
 
         success = GaugeMetricFamily(
@@ -171,7 +201,7 @@ class BatchCollector:
             "Time of the last completed stage attempt.",
             labels=["stage"],
         )
-        for stage, (timestamp, succeeded) in latest.items():
+        for stage, ((timestamp, _), succeeded) in latest.items():
             success.add_metric([stage], int(succeeded))
             completed.add_metric([stage], timestamp)
         yield success
@@ -192,13 +222,11 @@ class BatchCollector:
         )
         if model is not None and model[1] in inference_times:
             active = model[1]
-            counts = accumulate(
-                inference_buckets[active][index] for index in range(len(INFERENCE_BUCKETS) + 1)
+            inference.add_metric(
+                [active],
+                histogram_buckets(INFERENCE_BUCKETS, inference_buckets[active]),
+                inference_times[active],
             )
-            buckets = zip(
-                [*(str(bound) for bound in INFERENCE_BUCKETS), "+Inf"], counts, strict=True
-            )
-            inference.add_metric([active], list(buckets), inference_times[active])
         yield inference
         health = GaugeMetricFamily(
             "credit_risk_exporter_source_up",
@@ -208,6 +236,11 @@ class BatchCollector:
         for source, healthy in self.source_health.items():
             health.add_metric([source], int(healthy))
         yield health
+
+
+def histogram_buckets(bounds: tuple, counts: Counter) -> list[tuple[str, int]]:
+    totals = accumulate(counts[index] for index in range(len(bounds) + 1))
+    return list(zip([*(str(bound) for bound in bounds), "+Inf"], totals, strict=True))
 
 
 def counter(name: str, help_text: str, labels: list[str], counts: dict) -> CounterMetricFamily:

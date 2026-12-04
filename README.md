@@ -8,8 +8,8 @@ ser usado para aprovar ou recusar credito.
 
 A Etapa 1 valida o CSV com Pandera, treina e avalia os modelos Dummy e regressão logística e
 publica os artefatos exploratórios no MLflow Tracking. A Etapa 2 simula Data Drift e Concept Drift
-em cenários separados, compara as distribuições e gera relatórios Evidently. A API oferece health
-checks e métricas operacionais.
+em cenários separados, compara as distribuições e gera relatórios Evidently. A Etapa 3 reúne
+métricas da API e dos jobs batch no Prometheus, logs sanitizados no Loki e painéis no Grafana.
 
 O CSV esta em `data/raw/loan_dataset_20000.csv`; segundo informacao do responsavel pelo projeto, a
 origem e o Kaggle. A pagina/autoria exata, licenca, representatividade e permissao de uso ainda nao
@@ -18,9 +18,9 @@ o uso a demonstracao controlada ate a verificacao e aprovacao apropriadas. O dat
 com DVC, nao como conteudo Git. Nenhum remote DVC foi configurado porque o destino AWS e as
 credenciais ainda dependem de decisao.
 
-A imagem Docker da API foi construida e smoke-testada; os servicos Compose iniciaram e seus
-endpoints de saude responderam com sucesso. A readiness da API retorna 503 enquanto nao houver
-modelo carregado, conforme esperado nesta fase.
+A API oferece health checks e métricas operacionais. A readiness retorna 503 enquanto o modelo
+servido estiver indisponível. A execução dos smoke tests em contêineres depende de um Docker
+Engine com suporte a contêineres Linux.
 
 ## Requisitos locais
 
@@ -114,7 +114,8 @@ Para publicar no MLflow do Compose a partir do host, configure a variável abaix
 $env:MLFLOW_TRACKING_URI = 'http://127.0.0.1:5000'
 ```
 
-`publication.json` associa a avaliação, a linhagem e os fingerprints dos modelos ao ID do run.
+`publication.json` associa a avaliação, a linhagem e os fingerprints dos modelos e do split ao ID
+do run. A avaliação e a publicação conferem o hash das posições do split usado no treino.
 `fit/pipelines.zip` contém os dois pipelines serializados, identificados pelos hashes de
 `fit/models.json`. Use os pipelines serializados apenas a partir do diretório de artefatos
 confiável do projeto.
@@ -169,11 +170,14 @@ Em cada cenário, `tests.json` contém as comparações de T0, T1 e T2 com o tre
 Os oito HTML em `reports/drift/{data,concept}/html/` mostram T1 e T2 contra cada referência,
 incluindo as distribuições Evidently, os sinais estatísticos e a tendência T0–T1–T2 de renda,
 emprego, prevalência, escores e métricas de classificação. O Concept Drift identifica os
-rótulos alterados em T1 e T2 como sintéticos. `reports/drift/publication.json` registra os hashes
-e o caminho dos artefatos publicados no mesmo run MLflow do baseline.
+rótulos alterados em T1 e T2 como sintéticos. A geração dos HTML é reproduzível com os mesmos
+dados, parâmetros, código e dependências. Cada HTML identifica a fonte, o split e o modelo.
+`reports/drift/publication.json` registra os hashes e o caminho dos artefatos publicados no mesmo
+run MLflow do baseline.
 
 Para as features numéricas, o PSI usa decis da referência, limites externos abertos e suavização
-de 0,5 por faixa. O KS assintótico compara treino e holdout, com resultados aproximados em
+de 0,5 por faixa. Uma referência constante usa três faixas, abaixo, igual e acima de seu valor.
+O KS assintótico compara treino e holdout, com resultados aproximados em
 colunas com empates. As categorias usam qui-quadrado com V de Cramér quando as frequências
 esperadas permitem. Contra T0, permutações dentro dos pares usam KS para numéricas e variação
 total para categorias. O ajuste de Holm é aplicado aos testes disponíveis em cada combinação
@@ -197,11 +201,6 @@ Interfaces locais:
 
 O usuario/senha temporarios do Airflow standalone sao gerados pelo servico; consulte
 `docker compose logs airflow`. As portas publicadas estao limitadas a `127.0.0.1`.
-
-No Linux, cAdvisor pode ser iniciado com `just services-up-linux-metrics`. Docker Desktop no
-Windows pode nao expor ao cAdvisor os metadados do host Linux da mesma forma; validar essa
-integracao antes de depender das metricas de infraestrutura. Se metricas do host Windows forem
-necessarias, usar o `windows_exporter` aprovado para o ambiente.
 
 ## Etapa 3 — Observabilidade de pipelines e modelos
 
@@ -234,9 +233,11 @@ com o UID do usuário que possui o diretório `logs/` quando usar o Airflow com 
 
 O painel **Credit Risk · Observabilidade** é provisionado na pasta **Credit Risk** do Grafana.
 Ele mostra disponibilidade dos scrapes, readiness, tráfego e erros HTTP, p95 de latência,
-status, volume e falhas por etapa, drift e a versão mais recente do baseline. Com cAdvisor,
-exibe CPU, memória, mudanças de início e indisponibilidade dos contêineres Linux. Caso o projeto
-passe a monitorar o host Windows, a fonte prevista é o `windows_exporter`.
+status, volume e falhas por etapa, drift e a versão mais recente do baseline. Os painéis por
+período comparam T0, T1 e T2 no último relatório sintético concluído. Com cAdvisor, o dashboard
+exibe CPU, memória, mudanças de início e indisponibilidade dos contêineres Linux. A disponibilidade
+dessas métricas no Docker Desktop depende do acesso do cAdvisor aos metadados do Docker. Caso o
+projeto passe a monitorar o host Windows, a fonte prevista é o `windows_exporter`.
 
 | Métrica | Emissor e interpretação |
 | --- | --- |
@@ -251,6 +252,9 @@ passe a monitorar o host Windows, a fonte prevista é o `windows_exporter`.
 | `credit_risk_data_contract_failures_total` | Exporter, ocorrências de violações por tipo de regra. Uma linha pode violar várias regras |
 | `credit_risk_drift_checks_total` | Exporter, comparações sintéticas por cenário, tipo e resultado |
 | `credit_risk_drift_alerts_total` | Exporter, contador reservado para alertas operacionais. Os cenários sintéticos atuais aparecem em `drift_checks_total` |
+| `credit_risk_drift_default_prevalence`, `credit_risk_drift_unemployed_fraction` | Exporter, frações de inadimplência e desemprego por cenário e período |
+| `credit_risk_drift_pr_auc` | Exporter, PR-AUC de inadimplência por cenário e período |
+| `credit_risk_drift_income_psi_max` | Exporter, maior PSI das duas colunas de renda em relação a T0, por cenário e período |
 | `credit_risk_inference_duration_seconds` | Exporter, histograma em segundos por chamada batch do baseline mais recente |
 | `credit_risk_inference_errors_total` | Exporter, erros batch de contrato de features, inferência ou probabilidades inválidas |
 | `credit_risk_batch_model_info` | Exporter, amostra com o fingerprint do baseline mais recente |
@@ -262,7 +266,12 @@ após reiniciar. Preserve o SQLite para manter o histórico dos contadores. Os i
 técnicos de eventos e execuções ficam nos registros de operação, fora dos labels Prometheus.
 Use o fingerprint `execution` do evento para correlacionar os estágios com o run do MLflow e o
 manifesto DVC. Os relatórios Evidently, os parâmetros, as métricas de avaliação e a linhagem
-continuam no mesmo run MLflow.
+continuam no mesmo run MLflow. Quando o DVC reaproveita um estágio, o exporter preserva as
+métricas da última tentativa executada.
+
+As regras locais do Prometheus sinalizam a última falha de ingestão ou contrato e a
+indisponibilidade de uma fonte batch. O Grafana exibe os alertas ativos. Os resultados dos
+cenários de drift são exploratórios e os limites operacionais aguardam aprovação.
 
 Alloy acompanha os JSONL da API (`logs/api/http.jsonl`) e do batch, incluindo as tarefas executadas
 pelo Airflow. Para os logs nativos dessas tarefas, encaminha somente um resumo de severidade.
@@ -270,9 +279,11 @@ No Grafana Explore, consulte `{job="credit-risk-pipeline"} | json` ou
 `{job="credit-risk-api"} | json`. Os labels de log são fixos por origem. A política de retenção
 e descarte fica sujeita à revisão de governança. [Processamento de logs no Alloy](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.process/)
 
-O workflow `Observability smoke` provisiona a stack, verifica health, consulta os scrapes e
-confere o dashboard e a entrega dos logs da API ao Loki. O smoke verifica que o diretório de
-eventos continua vazio durante a inicialização dos serviços.
+O workflow `Observability smoke` verifica o lockfile, o lint e os testes e executa os estágios DVC
+com dados sintéticos. O smoke do Compose valida health, scrapes, métricas de contêineres, o
+dashboard e a entrega dos logs da API ao Loki. Ele verifica que a inicialização dos serviços
+deixa o diretório de eventos vazio. Em um passo separado, o CI dispara a DAG com um fixture
+inválido e verifica o bloqueio das tarefas dependentes, o alerta e os logs sanitizados.
 
 ### AWS
 

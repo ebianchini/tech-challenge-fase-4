@@ -68,6 +68,8 @@ stages:
   score_drift:
     cmd: python -m credit_risk.training.cli score-scenarios
     deps:
+      - reports/stage1/fit/models.json
+      - reports/stage1/fit/pipelines.zip
       - reports/drift/data/manifests
       - reports/drift/concept/manifests
     outs:
@@ -78,6 +80,10 @@ stages:
   report_drift:
     cmd: python -m credit_risk.training.cli report-drift
     deps:
+      - reports/stage1/fit/models.json
+      - reports/stage1/fit/pipelines.zip
+      - reports/drift/data/manifests
+      - reports/drift/concept/manifests
       - reports/drift/data/scores.json
       - reports/drift/concept/scores.json
     outs:
@@ -93,6 +99,10 @@ stages:
     cmd: python -m credit_risk.training.cli publish-pipeline
     deps:
       - reports/stage1/publication.json
+      - reports/drift/data/manifests
+      - reports/drift/concept/manifests
+      - reports/drift/data/scores.json
+      - reports/drift/concept/scores.json
       - reports/drift/data/tests.json
       - reports/drift/concept/tests.json
       - reports/drift/data/html

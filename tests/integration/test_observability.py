@@ -1,5 +1,6 @@
 import json
 from collections import Counter
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
@@ -8,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
 
+from credit_risk.monitoring import events
 from credit_risk.monitoring.events import (
     batch_step,
     record_drift,
@@ -105,7 +107,14 @@ def test_real_cli_events_survive_exporter_restart_and_block_invalid_batch(tmp_pa
     assert "loans_invalid" not in metrics and "annual_income" not in metrics
 
 
-def test_model_and_drift_metrics_are_bounded(tmp_path: Path) -> None:
+def test_model_and_drift_metrics_are_bounded(tmp_path: Path, monkeypatch) -> None:
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1, tzinfo=UTC)
+
+    monkeypatch.setattr(events, "datetime", FixedClock)
+    monkeypatch.setattr(events, "_last_timestamp", None)
     with batch_step("train_baseline"):
         record_model("a" * 64)
     with batch_step("train_baseline"):
@@ -125,6 +134,7 @@ def test_model_and_drift_metrics_are_bounded(tmp_path: Path) -> None:
     )
     store = EventStore(directory, tmp_path / "state.db")
     assert store.refresh() == {"local": False}
+    assert len({event["timestamp"] for event in store.events()}) == 4
     with TestClient(create_app(store)) as client:
         metrics = client.get("/metrics").text
     assert (
@@ -150,6 +160,67 @@ def test_model_and_drift_metrics_are_bounded(tmp_path: Path) -> None:
         == 0
     )
     assert "a" * 64 not in metrics and "customer-identifier" not in metrics
+
+
+def test_drift_trend_survives_restart_and_ignores_partial_report(tmp_path: Path) -> None:
+    trend = {
+        period: {
+            "default_prevalence": prevalence,
+            "unemployed_fraction": 0.05,
+            "pr_auc": 0.4,
+            "income_psi_max": 0.0,
+        }
+        for period, prevalence in zip(("T0", "T1", "T2"), (0.2, 0.25, 0.3), strict=True)
+    }
+    with batch_step("generate_drift_reports"):
+        record_drift("concept", Counter(stable=3))  # Event from a worker using the old schema.
+    with batch_step("generate_drift_reports"):
+        record_drift("concept", Counter(exploratory_signal=4), trend=trend)
+    with pytest.raises(RuntimeError), batch_step("generate_drift_reports"):
+        record_drift("data", Counter(exploratory_signal=4), trend=trend)
+        raise RuntimeError
+
+    directory = tmp_path / "events"
+    store = EventStore(directory, tmp_path / "state.db")
+    assert store.refresh() == {"local": True}
+    assert sorted(event["schema"] for event in store.events()) == [1, 1, 2]
+    for file in directory.glob("*.jsonl"):
+        file.unlink()
+    with TestClient(create_app(EventStore(directory, store.database))) as client:
+        metrics = client.get("/metrics").text
+    for period, values in trend.items():
+        for name, value in values.items():
+            assert (
+                sample(
+                    metrics, f"credit_risk_drift_{name}", {"scenario": "concept", "period": period}
+                )
+                == value
+            )
+    assert 'credit_risk_drift_pr_auc{period="T0",scenario="data"}' not in metrics
+    assert (
+        sample(
+            metrics,
+            "credit_risk_drift_checks_total",
+            {"scenario": "concept", "drift_type": "concept", "status": "stable"},
+        )
+        == 3
+    )
+
+
+def test_exporter_survives_a_corrupt_event_and_reports_source_health(tmp_path: Path) -> None:
+    directory = tmp_path / "events"
+    store = EventStore(directory, tmp_path / "state.db")
+    corrupt = directory / f"{uuid4().hex}.jsonl"
+    corrupt.write_bytes(b"[" * 2_000 + b"]" * 2_000)
+    with batch_step("validate_source"):
+        pass
+    assert store.refresh() == {"local": False}
+    assert len(list(store.events())) == 1
+    corrupt.unlink()
+    assert store.refresh() == {"local": True}
+    directory.rename(tmp_path / "unavailable")
+    assert store.refresh() == {"local": False}
+    assert len(list(store.events())) == 1
 
 
 def test_s3_replay_reuses_the_local_event_identity(tmp_path: Path) -> None:
