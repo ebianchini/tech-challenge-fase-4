@@ -1,3 +1,5 @@
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+
 default:
     @just --list
 
@@ -8,7 +10,7 @@ lock-check:
     uv lock --check
 
 test:
-    uv run pytest
+    uv run --group training pytest
 
 lint:
     uv run ruff check
@@ -24,6 +26,9 @@ validate-data:
 
 train:
     uv run --group training credit-risk train
+
+dvc-repro:
+    uv run --group training dvc repro
 
 simulate-drift:
     uv run --group training credit-risk simulate-drift

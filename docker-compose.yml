@@ -89,7 +89,7 @@ services:
       - "5000"
       - --backend-store-uri
       - sqlite:////mlflow/mlflow.db
-      - --default-artifact-root
+      - --artifacts-destination
       - file:///mlflow/artifacts
       - --allowed-hosts
       - localhost,127.0.0.1,mlflow
@@ -108,16 +108,20 @@ services:
       retries: 3
 
   airflow:
-    image: apache/airflow:3.4.0-python3.12
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
     command: standalone
     environment:
       AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      MLFLOW_TRACKING_URI: http://mlflow:5000
     ports:
       - 127.0.0.1:8080:8080
     volumes:
       - airflow-data:/opt/airflow
       - ./dags:/opt/airflow/dags:ro
+      - ./data/raw:/opt/credit-risk/data/raw:ro
       - airflow-logs:/opt/airflow/logs
     healthcheck:
       test:

@@ -1,0 +1,282 @@
+"""Stage 1 orchestration shared by the CLI, DVC and Airflow."""
+
+import hashlib
+import io
+import math
+import pickle
+import platform
+import re
+import subprocess
+from importlib.metadata import version
+from pathlib import Path
+from zipfile import ZipFile, ZipInfo
+
+import pandas as pd
+
+from credit_risk.training.artifacts import (
+    PipelineError,
+    json_bytes,
+    read_json,
+    sha256,
+    write_bytes,
+    write_json,
+)
+from credit_risk.training.baseline import (
+    evaluate,
+    fit_models,
+    make_splits,
+    predict_default,
+    verify_splits,
+)
+from credit_risk.training.contracts import (
+    CATEGORY_DOMAINS,
+    FEATURES,
+    TARGET,
+    read_source,
+    schema_manifest,
+)
+
+DEFAULT_SOURCE = Path("data/raw/loan_dataset_20000.csv")
+DVC_POINTER = DEFAULT_SOURCE.with_suffix(".csv.dvc")
+
+
+def profile(frame: pd.DataFrame) -> dict:
+    numeric = frame.select_dtypes(include="number")
+    return {
+        "rows": len(frame),
+        "columns": len(frame.columns),
+        "dtypes": frame.dtypes.astype(str).to_dict(),
+        "null_counts": frame.isna().sum().to_dict(),
+        "exact_duplicate_rows": int(frame.duplicated(keep=False).sum()),
+        "numeric_ranges": {
+            name: {"min": float(numeric[name].min()), "max": float(numeric[name].max())}
+            for name in numeric
+        },
+        "domain_counts": {
+            name: {str(value): int(count) for value, count in frame[name].value_counts().items()}
+            for name in (*CATEGORY_DOMAINS, TARGET)
+        },
+        "consistency_review": {
+            "monthly_annual_income_difference_over_0_12": int(
+                ((frame.monthly_income * 12 - frame.annual_income).abs() > 0.12).sum()
+            ),
+            "current_balance_over_credit_limit": int(
+                (frame.current_balance > frame.total_credit_limit).sum()
+            ),
+        },
+    }
+
+
+def load_params(path: Path) -> dict:
+    params = read_json(path)
+    if not isinstance(params, dict) or set(params) != {
+        "seed",
+        "evaluation_threshold",
+        "logistic_max_iter",
+    }:
+        raise PipelineError("Expected seed, evaluation_threshold and logistic_max_iter parameters")
+    seed = params["seed"]
+    threshold = params["evaluation_threshold"]
+    max_iter = params["logistic_max_iter"]
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise PipelineError("seed must be an unsigned 32-bit integer")
+    if type(threshold) not in (int, float) or not 0 < threshold < 1 or not math.isfinite(threshold):
+        raise PipelineError("evaluation_threshold must be a finite number in (0, 1)")
+    if type(max_iter) is not int or max_iter < 1:
+        raise PipelineError("logistic_max_iter must be a positive integer")
+    return params
+
+
+def source_identity(source: Path, content: bytes) -> dict:
+    actual = hashlib.md5(content, usedforsecurity=False).hexdigest()
+    expected = None
+    if DVC_POINTER.is_file():
+        match = re.search(r"\bmd5: ([a-f0-9]{32})\b", DVC_POINTER.read_text(encoding="utf-8"))
+        expected = match.group(1) if match else None
+    if source.resolve() == DEFAULT_SOURCE.resolve() and actual != expected:
+        raise PipelineError("Source hash does not match the DVC pointer")
+    return {
+        "sha256": sha256(content),
+        "md5": actual,
+        "bytes": len(content),
+        "dvc_pointer": DVC_POINTER.as_posix() if actual == expected else None,
+        "origin": "dvc_reference" if actual == expected else "alternate_input",
+    }
+
+
+def code_identity() -> dict:
+    paths = sorted(Path(__file__).parent.glob("*.py"))
+    hashes = {path.name: sha256(path.read_bytes()) for path in paths}
+    lockfile = Path("uv.lock")
+    return {
+        "training_source_sha256": sha256(json_bytes(hashes)),
+        "uv_lock_sha256": sha256(lockfile.read_bytes()) if lockfile.is_file() else None,
+        "python": platform.python_version(),
+        "platform": platform.system(),
+        "architecture": platform.machine(),
+        "packages": {
+            package: version(package)
+            for package in ("pandera", "pandas", "numpy", "scikit-learn", "mlflow", "evidently")
+        },
+    }
+
+
+def git_commit() -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"], check=False, capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+class PipelineRun:
+    def __init__(self, source: Path, output: Path, params: Path):
+        if not source.is_file():
+            raise PipelineError(
+                "Dataset missing. Restore the DVC source or supply an explicit --source"
+            )
+        self.content = source.read_bytes()
+        self.output = output
+        self.params = load_params(params)
+        identity = {
+            "source": source_identity(source, self.content),
+            "parameters": self.params,
+            "code": code_identity(),
+            "schema": schema_manifest(),
+        }
+        self.execution = sha256(json_bytes(identity))
+        self.lineage = dict(identity, execution=self.execution, git_commit=git_commit())
+
+    def save(self, name: str, data: dict) -> None:
+        write_json(self.output / name, {"lineage": self.lineage, **data})
+
+    def load(self, name: str) -> dict:
+        path = self.output / name
+        if not path.is_file():
+            raise PipelineError(f"Required pipeline artifact is missing ({name})")
+        data = read_json(path)
+        if data["lineage"]["execution"] != self.execution:
+            raise PipelineError(f"Pipeline artifact is out of date ({name})")
+        return data
+
+    def validate(self) -> None:
+        frame = read_source(self.content)
+        self.save("contract.json", {"status": "valid", "rows": len(frame)})
+
+    def validated_frame(self) -> pd.DataFrame:
+        self.load("contract.json")
+        return read_source(self.content)
+
+    def profile_data(self) -> None:
+        self.save("profile.json", profile(self.validated_frame()))
+
+    def split(self) -> None:
+        frame = self.validated_frame()
+        self.load("profile.json")
+        partitions = make_splits(frame, self.params["seed"])
+        self.save(
+            "splits.json",
+            {
+                "positions": partitions,
+                "reference": "train",
+                "holdout": "test",
+                "counts": {name: len(indices) for name, indices in partitions.items()},
+                "target_counts": {
+                    name: {
+                        str(value): int(count)
+                        for value, count in frame.iloc[indices][TARGET].value_counts().items()
+                    }
+                    for name, indices in partitions.items()
+                },
+            },
+        )
+
+    def partitions(self) -> dict[str, pd.DataFrame]:
+        frame = self.validated_frame()
+        positions = self.load("splits.json")["positions"]
+        verify_splits(frame, positions)
+        return {name: frame.iloc[indices].copy() for name, indices in positions.items()}
+
+    def fit(self) -> None:
+        train = self.partitions()["train"]
+        models = fit_models(
+            train[list(FEATURES)],
+            train[TARGET],
+            self.params["seed"],
+            self.params["logistic_max_iter"],
+        )
+        fingerprints = {}
+        bundle = io.BytesIO()
+        with ZipFile(bundle, "w") as archive:
+            for name, model in models.items():
+                content = pickle.dumps(model, protocol=5)
+                digest = sha256(content)
+                archive.writestr(ZipInfo(f"{digest}.pkl"), content)
+                fingerprints[name] = digest
+        write_bytes(self.output / "fit/pipelines.zip", bundle.getvalue())
+        self.save(
+            "fit/models.json",
+            {
+                "models": fingerprints,
+                "bundle_sha256": sha256(bundle.getvalue()),
+                "classifiers": {
+                    name: model.named_steps["classifier"].get_params(deep=False)
+                    for name, model in models.items()
+                },
+                "registry_status": "exploratory_only",
+            },
+        )
+
+    def model_bundle(self) -> tuple[dict, bytes]:
+        self.load("contract.json")
+        manifest = self.load("fit/models.json")
+        bundle = (self.output / "fit/pipelines.zip").read_bytes()
+        if sha256(bundle) != manifest["bundle_sha256"]:
+            raise PipelineError("Model bundle fingerprint mismatch")
+        return manifest, bundle
+
+    def models(self) -> dict:
+        manifest, bundle = self.model_bundle()
+        models = {}
+        with ZipFile(io.BytesIO(bundle)) as archive:
+            for name, digest in manifest["models"].items():
+                content = archive.read(f"{digest}.pkl")
+                if sha256(content) != digest:
+                    raise PipelineError("Model artifact fingerprint mismatch")
+                # The bundle is produced by this pipeline in the private workspace.
+                models[name] = pickle.loads(content)
+        return models
+
+    def evaluate(self) -> None:
+        partitions = self.partitions()
+        models = self.models()
+        threshold = self.params["evaluation_threshold"]
+        scores = {
+            split: {
+                name: evaluate(
+                    partitions[split][TARGET],
+                    predict_default(model, partitions[split][list(FEATURES)]),
+                    threshold,
+                )
+                for name, model in models.items()
+            }
+            for split in ("validation", "test")
+        }
+        self.save(
+            "evaluation.json",
+            {
+                "results": scores,
+                "models": self.load("fit/models.json")["models"],
+                "evaluation_threshold": threshold,
+                "threshold_purpose": "offline_diagnostic_only",
+                "pr_auc_method": "trapezoidal_precision_recall_curve",
+                "limitations": [
+                    "Exploratory comparison without approved promotion gates",
+                    "No observation dates or temporal holdout available",
+                    "Availability of baseline features at scoring time is provisional",
+                    "No subgroup evaluation or recalibration performed",
+                ],
+            },
+        )

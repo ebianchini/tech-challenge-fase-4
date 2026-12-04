@@ -1,0 +1,96 @@
+schema: '2.0'
+stages:
+  validate_data:
+    cmd: python -m credit_risk.training.cli validate-data
+    deps:
+    - path: data/raw/loan_dataset_20000.csv
+      hash: md5
+      md5: 8e59d5aab11b1bdd63d603c49bf3d557
+      size: 2611038
+    - path: src/credit_risk/training
+      hash: md5
+      md5: 4ee1e726cf11d805aa309e1733754f44.dir
+      size: 42308
+      nfiles: 8
+    - path: uv.lock
+      hash: md5
+      md5: 2e2dd3afc265e0a151bc7eecbb14e40e
+      size: 342017
+    params:
+      params.json:
+        evaluation_threshold: 0.5
+        logistic_max_iter: 1000
+        seed: 42
+    outs:
+    - path: reports/stage1/contract.json
+      hash: md5
+      md5: e2f0a7b9b7fa62d36c0fd45c521e6969
+      size: 5939
+    - path: reports/stage1/profile.json
+      hash: md5
+      md5: eb3d22f386d0534a82fc193558707b9a
+      size: 9872
+  split:
+    cmd: python -m credit_risk.training.cli create-splits
+    deps:
+    - path: reports/stage1/contract.json
+      hash: md5
+      md5: e2f0a7b9b7fa62d36c0fd45c521e6969
+      size: 5939
+    - path: reports/stage1/profile.json
+      hash: md5
+      md5: eb3d22f386d0534a82fc193558707b9a
+      size: 9872
+    outs:
+    - path: reports/stage1/splits.json
+      hash: md5
+      md5: 383884b1ad5427c92ef6ee9adebfcbc9
+      size: 255197
+  fit:
+    cmd: python -m credit_risk.training.cli fit-baseline
+    deps:
+    - path: reports/stage1/splits.json
+      hash: md5
+      md5: 383884b1ad5427c92ef6ee9adebfcbc9
+      size: 255197
+    outs:
+    - path: reports/stage1/fit/models.json
+      hash: md5
+      md5: d9fcd1a23ac14e678bd8a9a19ae46365
+      size: 6702
+    - path: reports/stage1/fit/pipelines.zip
+      hash: md5
+      md5: 76574fb95da75d62d22d603355a2426a
+      size: 7025
+  evaluate:
+    cmd: python -m credit_risk.training.cli evaluate-baseline
+    deps:
+    - path: reports/stage1/fit/models.json
+      hash: md5
+      md5: d9fcd1a23ac14e678bd8a9a19ae46365
+      size: 6702
+    - path: reports/stage1/fit/pipelines.zip
+      hash: md5
+      md5: 76574fb95da75d62d22d603355a2426a
+      size: 7025
+    - path: reports/stage1/splits.json
+      hash: md5
+      md5: 383884b1ad5427c92ef6ee9adebfcbc9
+      size: 255197
+    outs:
+    - path: reports/stage1/evaluation.json
+      hash: md5
+      md5: 611540e199f204bdbc1f4ae7bf8f280a
+      size: 11518
+  publish:
+    cmd: python -m credit_risk.training.cli publish-baseline
+    deps:
+    - path: reports/stage1/evaluation.json
+      hash: md5
+      md5: 611540e199f204bdbc1f4ae7bf8f280a
+      size: 11518
+    outs:
+    - path: reports/stage1/publication.json
+      hash: md5
+      md5: 4499b7ed8b5bd01c15209cdf8c0cadae
+      size: 6228
