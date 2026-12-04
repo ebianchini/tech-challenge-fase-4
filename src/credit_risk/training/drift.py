@@ -1,6 +1,7 @@
 """Score synthetic snapshots and produce statistical and Evidently reports."""
 
 import re
+from collections import Counter
 from html import escape
 
 import numpy as np
@@ -8,6 +9,7 @@ import pandas as pd
 from evidently import DataDefinition, Dataset, Report
 from evidently.presets import DataSummaryPreset
 
+from credit_risk.monitoring.events import record_drift, record_rows
 from credit_risk.training.artifacts import PipelineError, sha256, write_bytes
 from credit_risk.training.baseline import evaluate, predict_default
 from credit_risk.training.contracts import CATEGORICAL_FEATURES, FEATURES, NUMERIC_FEATURES, TARGET
@@ -42,12 +44,18 @@ def score_scenarios(run: DriftRun) -> None:
     model = run.baseline.models()["logistic"]
     threshold = run.baseline.params["evaluation_threshold"]
     train = partitions["train"]
-    reference = score_summary(train, predict_default(model, train[list(FEATURES)]), threshold)
+    reference = score_summary(
+        train, predict_default(model, train[list(FEATURES)], model_version=run.model), threshold
+    )
     for scenario in SCENARIOS:
         results = {}
         for period, manifest, frame in verified_snapshots(run, partitions["test"], scenario):
             results[period] = {
-                **score_summary(frame, predict_default(model, frame[list(FEATURES)]), threshold),
+                **score_summary(
+                    frame,
+                    predict_default(model, frame[list(FEATURES)], model_version=run.model),
+                    threshold,
+                ),
                 "snapshot_sha256": manifest["snapshot_sha256"],
                 "label_origin": manifest["label_origin"],
             }
@@ -61,11 +69,14 @@ def score_scenarios(run: DriftRun) -> None:
                 "model": run.model,
             },
         )
+    record_rows(len(train) + len(SCENARIOS) * len(PERIODS) * len(partitions["test"]))
 
 
-def scoring_view(frame: pd.DataFrame, model, categories: list[str]) -> pd.DataFrame:
+def scoring_view(
+    frame: pd.DataFrame, model, categories: list[str], model_version: str
+) -> pd.DataFrame:
     view = frame[list(FEATURES)].copy()
-    view[SCORE] = predict_default(model, view)
+    view[SCORE] = predict_default(model, view, model_version=model_version)
     # Evidently needs native numeric dtypes to build the summary visualizations.
     view = view.astype(dict.fromkeys(NUMERIC_FEATURES, "float64"))
     if TARGET in categories:
@@ -101,14 +112,14 @@ def generate_reports(run: DriftRun) -> None:
         categories = list(CATEGORICAL_FEATURES)
         if scenario == "concept":
             categories.append(TARGET)
-        reference = scoring_view(partitions["train"], model, categories)
+        reference = scoring_view(partitions["train"], model, categories, run.model)
         views = {}
         for period, manifest, snapshot in verified_snapshots(run, partitions["test"], scenario):
             if scores["results"][period]["snapshot_sha256"] != manifest["snapshot_sha256"]:
                 raise PipelineError(
                     f"Drift scores refer to a different snapshot ({scenario}/{period})"
                 )
-            views[period] = scoring_view(snapshot, model, categories)
+            views[period] = scoring_view(snapshot, model, categories, run.model)
 
         references = {"train": reference, "T0": views["T0"]}
         comparisons = {
@@ -119,6 +130,7 @@ def generate_reports(run: DriftRun) -> None:
             for period, view in views.items()
         }
         files = {}
+        check_counts = Counter()
         definition = DataDefinition(
             numerical_columns=[*NUMERIC_FEATURES, SCORE], categorical_columns=categories
         )
@@ -132,6 +144,13 @@ def generate_reports(run: DriftRun) -> None:
                     origin_auc - scores["results"][period]["evaluation"]["metrics"]["pr_auc"],
                     run.config["operational_thresholds"],
                 )
+                review = comparison["operational_review"]
+                if review.get("matching_columns") or review.get("pr_auc_drop_matches"):
+                    check_counts["reviewed_signal"] += 1
+                elif any(test.get("exploratory_signal") for test in comparison["tests"].values()):
+                    check_counts["exploratory_signal"] += 1
+                else:
+                    check_counts["stable"] += 1
                 result = Report([DataSummaryPreset()]).run(
                     current,
                     Dataset.from_pandas(ref, data_definition=definition),
@@ -171,6 +190,7 @@ def generate_reports(run: DriftRun) -> None:
                 "reports_sha256": files,
             },
         )
+        record_drift(scenario, check_counts)
 
 
 def display(value) -> str:

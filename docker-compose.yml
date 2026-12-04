@@ -12,6 +12,11 @@ services:
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
+    configs:
+      - source: api_targets
+        target: /etc/prometheus/targets/api.yml
+      - source: exporter_targets
+        target: /etc/prometheus/targets/exporter.yml
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/healthy"]
       interval: 30s
@@ -42,7 +47,10 @@ services:
       retries: 3
 
   loki:
-    image: grafana/loki:3.7.11
+    build:
+      context: ./monitoring
+      dockerfile: Dockerfile.probes
+      target: loki
     command: ["-config.file=/etc/loki/config.yml"]
     ports:
       - 127.0.0.1:3100:3100
@@ -50,13 +58,17 @@ services:
       - ./monitoring/loki/config.yml:/etc/loki/config.yml:ro
       - loki-data:/loki
     healthcheck:
-      test: ["CMD", "/usr/bin/loki", "-version"]
+      test: ["CMD", "/usr/local/bin/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3100/ready"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 30s
 
   alloy:
-    image: grafana/alloy:v1.22.0
+    build:
+      context: ./monitoring
+      dockerfile: Dockerfile.probes
+      target: alloy
     command:
       - run
       - --server.http.listen-addr=0.0.0.0:12345
@@ -73,7 +85,7 @@ services:
       - airflow-logs:/var/log/airflow:ro
       - alloy-data:/var/lib/alloy/data
     healthcheck:
-      test: ["CMD", "/bin/alloy", "--version"]
+      test: ["CMD", "/usr/local/bin/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:12345/-/ready"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -112,28 +124,33 @@ services:
       context: .
       dockerfile: Dockerfile.airflow
     command: standalone
+    user: "${AIRFLOW_UID:-50000}:0"
     environment:
       AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       MLFLOW_TRACKING_URI: http://mlflow:5000
+      CREDIT_RISK_EVENTS_DIR: /var/log/credit-risk/batch
     ports:
       - 127.0.0.1:8080:8080
     volumes:
       - airflow-data:/opt/airflow
       - ./dags:/opt/airflow/dags:ro
       - ./data/raw:/opt/credit-risk/data/raw:ro
+      - ./logs:/var/log/credit-risk
       - airflow-logs:/opt/airflow/logs
     healthcheck:
       test:
-        - CMD-SHELL
-        - "curl --fail --silent http://localhost:8080/api/v2/monitor/health > /dev/null"
+        - CMD
+        - python
+        - -c
+        - "import json, urllib.request; result = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/v2/monitor/health', timeout=5)); assert all(result[key]['status'] == 'healthy' for key in ('metadatabase', 'scheduler'))"
       interval: 30s
       timeout: 10s
       retries: 5
       start_period: 60s
 
   cadvisor:
-    image: google/cadvisor:v0.33.0
+    image: ghcr.io/google/cadvisor:v0.61.1
     profiles: ["linux-metrics"]
     privileged: true
     devices:
@@ -160,3 +177,11 @@ volumes:
   loki-data:
   mlflow-data:
   prometheus-data:
+
+configs:
+  api_targets:
+    content: |
+      - targets: ["${CREDIT_RISK_API_TARGET:-host.docker.internal:8000}"]
+  exporter_targets:
+    content: |
+      - targets: ["${CREDIT_RISK_EXPORTER_TARGET:-host.docker.internal:9100}"]

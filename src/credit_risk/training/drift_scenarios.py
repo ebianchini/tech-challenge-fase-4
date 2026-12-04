@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from credit_risk.monitoring.events import record_rows
 from credit_risk.training.artifacts import PipelineError, json_bytes, read_json, sha256, write_json
 from credit_risk.training.contracts import CATEGORICAL_FEATURES, NUMERIC_FEATURES, TARGET
 from credit_risk.training.pipeline import PipelineRun
@@ -191,6 +192,7 @@ def simulate(run: DriftRun, scenario: str) -> None:
                 "limitation": LIMITATION,
             },
         )
+    record_rows(len(holdout))
 
 
 def verified_snapshots(run: DriftRun, holdout: pd.DataFrame, scenario: str):

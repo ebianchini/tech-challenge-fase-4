@@ -19,7 +19,10 @@ format:
     uv run ruff format
 
 api:
-    uv run uvicorn credit_risk.api.app:app --host 0.0.0.0 --reload
+    uv run uvicorn credit_risk.api.app:app --host 0.0.0.0 --no-access-log --reload
+
+exporter:
+    uv run python -m credit_risk.monitoring.exporter --host 0.0.0.0
 
 validate-data:
     uv run --group training credit-risk validate-data
@@ -46,10 +49,10 @@ dvc-status:
     uv run --group training dvc status
 
 services-up:
-    docker compose up -d
+    docker compose up --build --wait
 
 services-up-linux-metrics:
-    docker compose --profile linux-metrics up -d
+    docker compose --profile linux-metrics up --build --wait
 
 services-status:
     docker compose ps

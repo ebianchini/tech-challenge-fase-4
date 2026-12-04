@@ -1,0 +1,15 @@
+# ADOT receiver fragment. Connect it to the chosen managed backend in the deployment configuration.
+receivers:
+  prometheus:
+    config:
+      global:
+        scrape_interval: 15s
+      scrape_configs:
+        - job_name: credit-risk-api
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["${env:CREDIT_RISK_API_TARGET}"]
+        - job_name: pipeline-exporter
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["${env:CREDIT_RISK_EXPORTER_TARGET}"]

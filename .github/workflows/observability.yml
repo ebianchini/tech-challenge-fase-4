@@ -1,0 +1,54 @@
+name: Observability smoke
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GRAFANA_ADMIN_USER: smoke-admin
+      CREDIT_RISK_EVENTS_DIR: logs/batch
+      CREDIT_RISK_EXPORTER_STATE: logs/exporter/ci.sqlite3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.11.11"
+      - name: Prepare clean host processes
+        shell: bash
+        run: |
+          mkdir -p logs/batch logs/api
+          echo "AIRFLOW_UID=$(id -u)" >> "$GITHUB_ENV"
+          smoke_password=$(openssl rand -hex 24)
+          echo "::add-mask::$smoke_password"
+          echo "GRAFANA_ADMIN_PASSWORD=$smoke_password" >> "$GITHUB_ENV"
+          uv sync --locked --no-default-groups
+          uv run --no-default-groups --locked uvicorn credit_risk.api.app:app --host 0.0.0.0 --no-access-log > "$RUNNER_TEMP/credit-risk-api.log" 2>&1 &
+          echo "CREDIT_RISK_API_PID=$!" >> "$GITHUB_ENV"
+          uv run --no-default-groups --locked python -m credit_risk.monitoring.exporter --host 0.0.0.0 > "$RUNNER_TEMP/credit-risk-exporter.log" 2>&1 &
+          echo "CREDIT_RISK_EXPORTER_PID=$!" >> "$GITHUB_ENV"
+      - name: Start observability services and check host scrapes
+        run: |
+          docker compose --profile linux-metrics config --quiet
+          docker compose --profile linux-metrics up --build --wait --wait-timeout 360
+          uv run --no-default-groups --locked python scripts/smoke_observability.py
+      - name: Service status on failure
+        if: failure()
+        run: docker compose --profile linux-metrics ps --all
+      - name: Stop services
+        if: always()
+        run: |
+          docker compose --profile linux-metrics down
+          for pid in "${CREDIT_RISK_API_PID:-}" "${CREDIT_RISK_EXPORTER_PID:-}"; do
+            if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+          done
