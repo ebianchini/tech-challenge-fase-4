@@ -11,7 +11,8 @@ from credit_risk.training.artifacts import PipelineError, read_json, sha256
 from credit_risk.training.baseline import predict_default
 from credit_risk.training.cli import main
 from credit_risk.training.contracts import FEATURES, TARGET, ContractError
-from credit_risk.training.drift import generate_reports, score_scenarios, simulate, snapshot
+from credit_risk.training.drift import generate_reports, score_scenarios
+from credit_risk.training.drift_scenarios import DriftRun, simulate, snapshot
 from credit_risk.training.pipeline import PipelineRun
 
 INVALID = Path(__file__).resolve().parents[1] / "fixtures" / "loans_invalid.csv"
@@ -66,7 +67,7 @@ def test_baseline_and_mlflow_retry_then_invalid_run_preserves_artifacts(
         "fit/pipelines.zip",
     }
     experiment_id = record.info.experiment_id
-    assert tracking.publish(run, None, include_drift=False) == record.info.run_id
+    assert tracking.publish(run, None) == record.info.run_id
     assert len(client.search_runs([experiment_id])) == 1
 
     existing = {path: sha256(path.read_bytes()) for path in output.rglob("*") if path.is_file()}
@@ -91,7 +92,7 @@ def test_baseline_and_mlflow_retry_then_invalid_run_preserves_artifacts(
 
 
 def test_drift_tasks_use_validated_holdout_and_preserve_scenario_isolation(
-    synthetic_loans, tmp_path
+    synthetic_loans, tmp_path, monkeypatch
 ) -> None:
     output = tmp_path / "results"
     run = PipelineRun(synthetic_loans, output, Path("params.json"))
@@ -108,34 +109,63 @@ def test_drift_tasks_use_validated_holdout_and_preserve_scenario_isolation(
     run.fit()
     run.evaluate()
     holdout = run.partitions()["test"]
+    drift = DriftRun(run, output / "drift", Path("drift.json"))
     for scenario, expected in (("data", [0, 3, 6]), ("concept", [0, 6, 12])):
-        simulate(run, scenario)
-        periods = run.load(f"drift/{scenario}/scenario.json")["periods"]
-        selection = [periods[name]["selected_positions"] for name in ("T0", "T1", "T2")]
+        simulate(drift, scenario)
+        periods = {
+            name: drift.load(f"{scenario}/manifests/{name}.json") for name in ("T0", "T1", "T2")
+        }
+        selection = [periods[name]["transformation"]["selected_positions"] for name in periods]
         assert list(map(len, selection)) == expected
         assert set(selection[1]) < set(selection[2])
-        frame = snapshot(holdout, scenario, periods["T2"])
+        assert periods["T0"]["snapshot_sha256"] == periods["T2"]["holdout_sha256"]
+        frame = snapshot(holdout, scenario, periods["T2"]["transformation"])
         if scenario == "concept":
-            assert frame[list(FEATURES)].equals(holdout[list(FEATURES)])
+            assert frame.drop(columns=TARGET).equals(holdout.drop(columns=TARGET))
             assert (frame[TARGET] != holdout[TARGET]).sum() == 12
+            assert periods["T0"]["features_sha256"] == periods["T2"]["features_sha256"]
+            assert periods["T2"]["label_origin"] == "synthetic_unobserved"
         else:
             assert frame[TARGET].equals(holdout[TARGET])
             assert np.allclose(frame.annual_income, holdout.annual_income * 1.05)
+            assert np.allclose(frame.monthly_income, holdout.monthly_income * 1.05)
+            assert holdout.loc[selection[2], "employment_status"].eq("Employed").all()
+            assert (
+                frame.employment_status.eq("Unemployed").sum()
+                - holdout.employment_status.eq("Unemployed").sum()
+                == 6
+            )
+        simulate(drift, scenario)
+        assert periods["T2"] == drift.load(f"{scenario}/manifests/T2.json")
 
-    score_scenarios(run)
-    generate_reports(run)
+    score_scenarios(drift)
+    generate_reports(drift)
     reports = list((output / "drift").rglob("*.html"))
     assert len(reports) == 8
-    assert all("Simulacao sintetica" in report.read_text(encoding="utf-8") for report in reports)
-    concept_scores = run.load("drift/concept/scores.json")
-    assert concept_scores["synthetic_labels"]
+    assert all("Tendência T0–T1–T2" in report.read_text(encoding="utf-8") for report in reports)
+    concept_scores = drift.load("concept/scores.json")
+    report = (drift.output / "concept/html/T2-vs-T0.html").read_text(encoding="utf-8")
+    assert "synthetic_unobserved" in report and "default_recall" in report
+    assert "Tendência das estatísticas por coluna" in report
     assert (
         concept_scores["results"]["T0"]["score_histogram"]
         == concept_scores["results"]["T2"]["score_histogram"]
     )
 
+    data_tests = drift.load("data/tests.json")["comparisons"]["T2"]
+    assert data_tests["T0"]["sample_design"] == "paired_holdout"
+    assert data_tests["T0"]["tests"]["annual_income"]["method"] == "paired_permutation_ks"
+    assert data_tests["train"]["sample_design"] == "disjoint_partitions"
+    tracking_dir = tmp_path / "tracking"
+    monkeypatch.setattr(tracking, "LOCAL_TRACKING", tracking_dir)
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    mlflow_run = tracking.publish(run, None)
+    assert tracking.publish(run, None, drift=drift) == mlflow_run
+    published = drift.load("publication.json")
+    assert len(published["artifacts_sha256"]) == 18
+    assert tracking.publish(run, None, drift=drift) == mlflow_run
+    assert published == drift.load("publication.json")
+
     invalid_run = PipelineRun(INVALID, output, Path("params.json"))
     with pytest.raises(PipelineError, match="out of date"):
-        simulate(invalid_run, "data")
-    with pytest.raises(PipelineError, match="out of date"):
-        score_scenarios(invalid_run)
+        DriftRun(invalid_run, drift.output, Path("drift.json"))

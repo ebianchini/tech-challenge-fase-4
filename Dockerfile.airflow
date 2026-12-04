@@ -11,7 +11,7 @@ RUN mkdir -p /opt/credit-risk /opt/credit-risk-venv \
     && chown airflow:root /opt/credit-risk /opt/credit-risk-venv
 
 WORKDIR /opt/credit-risk
-COPY --chown=airflow:root pyproject.toml uv.lock params.json ./
+COPY --chown=airflow:root pyproject.toml uv.lock params.json drift.json ./
 COPY --chown=airflow:root src/ ./src/
 USER airflow
 RUN uv sync --frozen --no-default-groups --group training --no-editable

@@ -7,8 +7,9 @@ ser usado para aprovar ou recusar credito.
 ## Estado da implementacao
 
 A Etapa 1 valida o CSV com Pandera, treina e avalia os modelos Dummy e regressão logística e
-publica os artefatos exploratórios no MLflow Tracking. A DAG batch também executa os cenários
-sintéticos e gera relatórios Evidently. A API oferece health checks e métricas operacionais.
+publica os artefatos exploratórios no MLflow Tracking. A Etapa 2 simula Data Drift e Concept Drift
+em cenários separados, compara as distribuições e gera relatórios Evidently. A API oferece health
+checks e métricas operacionais.
 
 O CSV esta em `data/raw/loan_dataset_20000.csv`; segundo informacao do responsavel pelo projeto, a
 origem e o Kaggle. A pagina/autoria exata, licenca, representatividade e permissao de uso ainda nao
@@ -55,12 +56,12 @@ just services-down
 
 ```powershell
 just validate-data
-just dvc-repro
+uv run --group training dvc repro publish
 ```
 
 `just validate-data` grava o resultado do contrato e o perfil agregado em `reports/stage1/`.
-`just dvc-repro` executa validação, split, treino, avaliação e publicação com os estágios do
-`dvc.yaml`. `just train` executa o mesmo fluxo diretamente. A fonte padrão precisa corresponder
+`dvc repro publish` executa validação, split, treino, avaliação e publicação do baseline com os
+estágios do `dvc.yaml`. `just train` executa o mesmo fluxo diretamente. A fonte padrão precisa corresponder
 ao hash registrado no ponteiro DVC. Use `--source` e `--output` para executar com outra fonte e
 em outro diretório. O manifesto identifica entradas alternativas explicitamente.
 
@@ -131,8 +132,60 @@ predições agregadas, testes e relatórios HTML.
 A publicação ocorre ao final no MLflow. Cada tarefa usa o diretório de artefatos da execução e
 avança somente com sucesso das dependências.
 
-Para executar simulação e detecção manualmente após o treino, use `just simulate-drift` e
-`just detect-drift`. `just report-drift` regenera os relatórios para cenários já pontuados.
+### Etapa 2 — Simulação e detecção de drift
+
+Execute as duas etapas com `just dvc-repro`. O DVC acompanha a validação, o treino, cada simulação,
+a avaliação dos snapshots, os relatórios e a publicação. Após treinar o baseline, é possível
+executar somente a Etapa 2 sem usar o DVC para orquestração.
+
+```powershell
+just simulate-drift
+just detect-drift
+just publish-drift
+```
+
+`just report-drift` usa os cenários já avaliados para gerar novamente os relatórios. O CLI aceita
+`--drift-config` para executar uma configuração alternativa. Com `--output` personalizado ou em
+uma execução da DAG, os artefatos ficam no subdiretório `drift` da execução.
+
+| Cenário | T0 | T1 | T2 |
+| --- | --- | --- | --- |
+| Data Drift | Holdout intacto | Rendas +2,5% e desemprego +2,5 p.p. | Rendas +5% e desemprego +5 p.p. |
+| Concept Drift | Holdout intacto | Inadimplência +5 p.p. | Inadimplência +10 p.p. |
+
+No Data Drift, somente linhas originalmente `Employed` podem ser reclassificadas como
+`Unemployed`. No Concept Drift, somente rótulos originalmente pagos podem mudar, com todos os
+preditores preservados. T1 é subconjunto de T2 em cada cenário. `drift.json` registra a seed e as
+intensidades em pontos-base. Se as proporções exigirem uma fração de linha ou ultrapassarem o
+grupo elegível, o estágio falha com a causa explícita.
+
+Os manifestos `reports/drift/{data,concept}/manifests/T*.json` registram a linhagem da fonte, a
+versão do código, o split, o schema, as posições selecionadas e as distribuições dos preditores
+do baseline e do alvo antes e depois da transformação. Os hashes permitem conferir o holdout,
+cada snapshot e a invariância das features no Concept Drift. A pontuação por linha é calculada
+em memória. `scores.json` persiste os histogramas e as métricas agregadas.
+
+Em cada cenário, `tests.json` contém as comparações de T0, T1 e T2 com o treino e o próprio T0.
+Os oito HTML em `reports/drift/{data,concept}/html/` mostram T1 e T2 contra cada referência,
+incluindo as distribuições Evidently, os sinais estatísticos e a tendência T0–T1–T2 de renda,
+emprego, prevalência, escores e métricas de classificação. O Concept Drift identifica os
+rótulos alterados em T1 e T2 como sintéticos. `reports/drift/publication.json` registra os hashes
+e o caminho dos artefatos publicados no mesmo run MLflow do baseline.
+
+Para as features numéricas, o PSI usa decis da referência, limites externos abertos e suavização
+de 0,5 por faixa. O KS assintótico compara treino e holdout, com resultados aproximados em
+colunas com empates. As categorias usam qui-quadrado com V de Cramér quando as frequências
+esperadas permitem. Contra T0, permutações dentro dos pares usam KS para numéricas e variação
+total para categorias. O ajuste de Holm é aplicado aos testes disponíveis em cada combinação
+de cenário, período e referência, com α exploratório de 0,05. As simulações são controladas e
+os resultados medem o efeito do experimento sobre a amostra disponível.
+[Documentação do KS](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.ks_2samp.html) ·
+[Testes por permutação](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.permutation_test.html) ·
+[Correções para comparações múltiplas](https://www.statsmodels.org/stable/generated/statsmodels.stats.multitest.multipletests.html)
+
+Os limites operacionais de PSI, p ajustado e queda de PR-AUC em `drift.json` permanecem nulos
+até revisão das áreas responsáveis. A configuração exige valores completos e uma referência de
+revisão para avaliar esses limites offline. A publicação gera relatórios e métricas agregadas.
 
 Interfaces locais:
 
