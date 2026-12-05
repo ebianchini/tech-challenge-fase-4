@@ -1,0 +1,49 @@
+stages:
+  validate_data:
+    cmd: python -m credit_risk.training.cli validate-data
+    deps:
+      - data/raw/loan_dataset_20000.csv
+      - src/credit_risk/training
+      - uv.lock
+    params:
+      - params.json:
+    outs:
+      - reports/stage1/contract.json:
+          persist: true
+      - reports/stage1/profile.json:
+          persist: true
+  split:
+    cmd: python -m credit_risk.training.cli create-splits
+    deps:
+      - reports/stage1/contract.json
+      - reports/stage1/profile.json
+    outs:
+      - reports/stage1/splits.json:
+          persist: true
+  fit:
+    cmd: python -m credit_risk.training.cli fit-baseline
+    deps:
+      - reports/stage1/splits.json
+    outs:
+      - reports/stage1/fit/models.json:
+          persist: true
+      - reports/stage1/fit/pipelines.zip:
+          persist: true
+  evaluate:
+    cmd: python -m credit_risk.training.cli evaluate-baseline
+    deps:
+      - reports/stage1/splits.json
+      - reports/stage1/fit/models.json
+      - reports/stage1/fit/pipelines.zip
+    outs:
+      - reports/stage1/evaluation.json:
+          persist: true
+  publish:
+    cmd: python -m credit_risk.training.cli publish-baseline
+    deps:
+      - reports/stage1/evaluation.json
+    always_changed: true
+    outs:
+      - reports/stage1/publication.json:
+          cache: false
+          persist: true

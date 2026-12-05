@@ -233,3 +233,4 @@ reports/
 logs/*
 !logs/.gitkeep
 mlruns/
+.mlflow/
