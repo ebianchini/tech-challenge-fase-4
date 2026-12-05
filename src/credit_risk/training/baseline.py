@@ -1,5 +1,7 @@
 """Stratified partitions, fitted pipelines and offline default-risk evaluation."""
 
+from time import perf_counter
+
 import numpy as np
 import pandas as pd
 from sklearn.calibration import calibration_curve
@@ -21,11 +23,13 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from credit_risk.monitoring.events import record_inference, record_scoring_failure
 from credit_risk.training.artifacts import PipelineError
 from credit_risk.training.contracts import (
     CATEGORICAL_FEATURES,
     NUMERIC_FEATURES,
     TARGET,
+    ContractError,
     validate_features,
 )
 
@@ -79,11 +83,26 @@ def fit_models(features: pd.DataFrame, target: pd.Series, seed: int, max_iter: i
     return models
 
 
-def predict_default(model: Pipeline, features: pd.DataFrame) -> np.ndarray:
-    features = validate_features(features)
-    default_column = model.classes_.tolist().index(0)
-    probabilities = model.predict_proba(features)[:, default_column]
+def predict_default(
+    model: Pipeline, features: pd.DataFrame, *, model_version: str | None = None
+) -> np.ndarray:
+    try:
+        features = validate_features(features)
+    except ContractError:
+        record_scoring_failure("invalid_features")
+        raise
+    start = perf_counter()
+    try:
+        default_column = model.classes_.tolist().index(0)
+        probabilities = model.predict_proba(features)[:, default_column]
+    except Exception:
+        record_scoring_failure("inference_failed")
+        raise
+    finally:
+        if model_version is not None:
+            record_inference(model_version, perf_counter() - start)
     if not (np.isfinite(probabilities) & (probabilities >= 0) & (probabilities <= 1)).all():
+        record_scoring_failure("invalid_probability")
         raise PipelineError("Model returned invalid default probabilities")
     return probabilities
 

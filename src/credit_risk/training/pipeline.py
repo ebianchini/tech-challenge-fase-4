@@ -13,6 +13,7 @@ from zipfile import ZipFile, ZipInfo
 
 import pandas as pd
 
+from credit_risk.monitoring.events import record_contract_failure, record_model, record_rows
 from credit_risk.training.artifacts import (
     PipelineError,
     json_bytes,
@@ -32,6 +33,7 @@ from credit_risk.training.contracts import (
     CATEGORY_DOMAINS,
     FEATURES,
     TARGET,
+    ContractError,
     read_source,
     schema_manifest,
 )
@@ -162,15 +164,25 @@ class PipelineRun:
         return data
 
     def validate(self) -> None:
-        frame = read_source(self.content)
+        frame = self._read_source()
+        record_rows(len(frame))
         self.save("contract.json", {"status": "valid", "rows": len(frame)})
+
+    def _read_source(self) -> pd.DataFrame:
+        try:
+            return read_source(self.content)
+        except ContractError as error:
+            record_contract_failure(error.violations, error.rows)
+            raise
 
     def validated_frame(self) -> pd.DataFrame:
         self.load("contract.json")
-        return read_source(self.content)
+        return self._read_source()
 
     def profile_data(self) -> None:
-        self.save("profile.json", profile(self.validated_frame()))
+        frame = self.validated_frame()
+        self.save("profile.json", profile(frame))
+        record_rows(len(frame))
 
     def split(self) -> None:
         frame = self.validated_frame()
@@ -192,6 +204,7 @@ class PipelineRun:
                 },
             },
         )
+        record_rows(len(frame))
 
     def partitions(self) -> dict[str, pd.DataFrame]:
         frame = self.validated_frame()
@@ -199,7 +212,11 @@ class PipelineRun:
         verify_splits(frame, positions)
         return {name: frame.iloc[indices].copy() for name, indices in positions.items()}
 
+    def _split_fingerprint(self) -> str:
+        return sha256(json_bytes(self.load("splits.json")["positions"]))
+
     def fit(self) -> None:
+        split_fingerprint = self._split_fingerprint()
         train = self.partitions()["train"]
         models = fit_models(
             train[list(FEATURES)],
@@ -220,6 +237,7 @@ class PipelineRun:
             "fit/models.json",
             {
                 "models": fingerprints,
+                "split_sha256": split_fingerprint,
                 "bundle_sha256": sha256(bundle.getvalue()),
                 "classifiers": {
                     name: model.named_steps["classifier"].get_params(deep=False)
@@ -228,10 +246,14 @@ class PipelineRun:
                 "registry_status": "exploratory_only",
             },
         )
+        record_rows(len(train))
+        record_model(fingerprints["logistic"])
 
     def model_bundle(self) -> tuple[dict, bytes]:
         self.load("contract.json")
         manifest = self.load("fit/models.json")
+        if manifest.get("split_sha256") != self._split_fingerprint():
+            raise PipelineError("Model bundle belongs to a different split")
         bundle = (self.output / "fit/pipelines.zip").read_bytes()
         if sha256(bundle) != manifest["bundle_sha256"]:
             raise PipelineError("Model bundle fingerprint mismatch")
@@ -252,12 +274,16 @@ class PipelineRun:
     def evaluate(self) -> None:
         partitions = self.partitions()
         models = self.models()
+        manifest = self.load("fit/models.json")
+        fingerprints = manifest["models"]
         threshold = self.params["evaluation_threshold"]
         scores = {
             split: {
                 name: evaluate(
                     partitions[split][TARGET],
-                    predict_default(model, partitions[split][list(FEATURES)]),
+                    predict_default(
+                        model, partitions[split][list(FEATURES)], model_version=fingerprints[name]
+                    ),
                     threshold,
                 )
                 for name, model in models.items()
@@ -268,7 +294,8 @@ class PipelineRun:
             "evaluation.json",
             {
                 "results": scores,
-                "models": self.load("fit/models.json")["models"],
+                "models": fingerprints,
+                "split_sha256": manifest["split_sha256"],
                 "evaluation_threshold": threshold,
                 "threshold_purpose": "offline_diagnostic_only",
                 "pr_auc_method": "trapezoidal_precision_recall_curve",
@@ -280,3 +307,12 @@ class PipelineRun:
                 ],
             },
         )
+        record_rows(len(partitions["validation"]) + len(partitions["test"]))
+
+    def load_evaluation(self, model_manifest: dict) -> dict:
+        evaluation = self.load("evaluation.json")
+        if evaluation["models"] != model_manifest["models"]:
+            raise PipelineError("Evaluation refers to a different model artifact")
+        if evaluation.get("split_sha256") != model_manifest["split_sha256"]:
+            raise PipelineError("Evaluation belongs to a different split")
+        return evaluation

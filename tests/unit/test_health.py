@@ -24,4 +24,19 @@ def test_metrics_endpoint_reports_model_not_ready() -> None:
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
-    assert "credit_risk_model_ready 0.0" in response.text
+    assert 'credit_risk_model_ready{model_version="unavailable"} 0.0' in response.text
+
+
+def test_http_logs_and_metrics_exclude_request_content(tmp_path) -> None:
+    response = client.post(
+        "/unregistered-path-value?secret=query-value",
+        headers={"Authorization": "Bearer token-value"},
+        json={"income": "request-body-value"},
+    )
+    assert response.status_code == 404
+    metrics = client.get("/metrics").text
+    log = (tmp_path / "http.jsonl").read_text(encoding="utf-8")
+    assert 'method="POST",route="unmatched",status="404"' in metrics
+    assert '"route":"unmatched"' in log
+    for secret in ("unregistered-path-value", "query-value", "token-value", "request-body-value"):
+        assert secret not in metrics + log

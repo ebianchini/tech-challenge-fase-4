@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import gettempdir
 from typing import TYPE_CHECKING
 
+from credit_risk.monitoring.events import batch_step
 from credit_risk.training.artifacts import PipelineError, sha256
 
 if TYPE_CHECKING:
@@ -34,20 +35,24 @@ DEFAULT_OUTPUT = Path("reports/stage1")
 
 
 def execute(task: str, run: "PipelineRun", tracking_uri: str | None, drift_config: Path) -> dict:
+    def step(name, action, *args, **kwargs):
+        with batch_step(name, run.execution):
+            return action(*args, **kwargs)
+
     if task in {"validate-contract", "validate-data", "train"}:
-        run.validate()
+        step("validate_contract", run.validate)
     if task in {"profile-data", "validate-data", "train"}:
-        run.profile_data()
+        step("profile_data", run.profile_data)
     if task in {"create-splits", "train"}:
-        run.split()
+        step("create_splits", run.split)
     if task in {"fit-baseline", "train"}:
-        run.fit()
+        step("train_baseline", run.fit)
     if task in {"evaluate-baseline", "train"}:
-        run.evaluate()
+        step("evaluate_baseline", run.evaluate)
     if task in {"publish-baseline", "train"}:
         from credit_risk.training.tracking import publish
 
-        return {"mlflow_run_id": publish(run, tracking_uri)}
+        return {"mlflow_run_id": step("publish_baseline", publish, run, tracking_uri)}
     if task.startswith("simulate-") or task in {
         "score-scenarios",
         "detect-drift",
@@ -61,25 +66,34 @@ def execute(task: str, run: "PipelineRun", tracking_uri: str | None, drift_confi
             if run.output.resolve() == DEFAULT_OUTPUT.resolve()
             else run.output / "drift"
         )
-        drift = DriftRun(run, output, drift_config)
+        drift = None
+
+        def drift_step(name, action, *args):
+            nonlocal drift
+            with batch_step(name, run.execution):
+                if drift is None:
+                    drift = DriftRun(run, output, drift_config)
+                return action(drift, *args)
+
         if task.startswith("simulate-"):
             for scenario in SCENARIOS:
                 if task in {"simulate-drift", f"simulate-{scenario}-drift"}:
-                    simulate(drift, scenario)
+                    drift_step(f"simulate_{scenario}_drift", simulate, scenario)
         elif task == "publish-pipeline":
             from credit_risk.training.tracking import publish
 
-            return {
-                "mlflow_run_id": publish(run, tracking_uri, drift=drift),
-                "drift_execution": drift.execution,
-            }
+            run_id = drift_step(
+                "publish_metrics_and_artifacts",
+                lambda drift_run: publish(run, tracking_uri, drift=drift_run),
+            )
+            return {"mlflow_run_id": run_id, "drift_execution": drift.execution}
         else:
             from credit_risk.training.drift import generate_reports, score_scenarios
 
             if task in {"score-scenarios", "detect-drift"}:
-                score_scenarios(drift)
+                drift_step("score_scenarios", score_scenarios)
             if task in {"detect-drift", "report-drift"}:
-                generate_reports(drift)
+                drift_step("generate_drift_reports", generate_reports)
         return {"drift_execution": drift.execution}
     return {}
 
@@ -107,7 +121,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     lock_path = Path(gettempdir()) / f"credit-risk-stage-{lock_id}.lock"
     try:
         with FileLock(lock_path, timeout=60):
-            run = PipelineRun(args.source, output, args.params)
+            if args.task in {"validate-source", "validate-data", "train"}:
+                with batch_step("validate_source"):
+                    run = PipelineRun(args.source, output, args.params)
+            else:
+                try:
+                    run = PipelineRun(args.source, output, args.params)
+                except (OSError, PipelineError, ValueError):
+                    with batch_step("validate_source"):
+                        raise
             result = execute(args.task, run, args.tracking_uri, args.drift_config)
     except ContractError as error:
         print(

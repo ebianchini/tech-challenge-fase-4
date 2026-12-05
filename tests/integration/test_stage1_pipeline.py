@@ -62,6 +62,8 @@ def test_baseline_and_mlflow_retry_then_invalid_run_preserves_artifacts(
         == evaluation["results"]["test"]["logistic"]["metrics"]["pr_auc"]
     )
     assert record.data.tags["model_registry_status"] == "exploratory_only_gates_pending"
+    assert record.data.tags["split_sha256"] == receipt["split_sha256"]
+    assert evaluation["split_sha256"] == receipt["split_sha256"]
     assert {artifact.path for artifact in client.list_artifacts(record.info.run_id, "fit")} == {
         "fit/models.json",
         "fit/pipelines.zip",
@@ -89,6 +91,29 @@ def test_baseline_and_mlflow_retry_then_invalid_run_preserves_artifacts(
         path: sha256(path.read_bytes()) for path in output.rglob("*") if path.is_file()
     } == existing
     assert len(client.search_runs([experiment_id])) == 1
+
+
+def test_baseline_bundle_and_evaluation_require_the_original_split(synthetic_loans, tmp_path):
+    run = PipelineRun(synthetic_loans, tmp_path / "results", Path("params.json"))
+    run.validate()
+    run.profile_data()
+    run.split()
+    run.fit()
+    run.evaluate()
+
+    saved_split = run.load("splits.json")
+    positions = saved_split["positions"]
+    positions["validation"], positions["test"] = positions["test"], positions["validation"]
+    run.save("splits.json", saved_split)
+    with pytest.raises(PipelineError, match="Model bundle belongs to a different split"):
+        run.evaluate()
+
+    # Refitting the same training rows yields the same model, but the evaluation is stale.
+    run.fit()
+    manifest, _ = run.model_bundle()
+    assert manifest["models"] == run.load("evaluation.json")["models"]
+    with pytest.raises(PipelineError, match="Evaluation belongs to a different split"):
+        tracking.publish(run, None)
 
 
 def test_drift_tasks_use_validated_holdout_and_preserve_scenario_isolation(

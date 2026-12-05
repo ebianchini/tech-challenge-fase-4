@@ -104,8 +104,9 @@ FEATURE_SCHEMA = pa.DataFrameSchema(
 
 
 class ContractError(ValueError):
-    def __init__(self, violations: dict[str, int]):
+    def __init__(self, violations: dict[str, int], rows: int | None = None):
         self.violations = violations
+        self.rows = rows
         super().__init__("Data contract rejected the batch")
 
 
@@ -125,7 +126,7 @@ def _validate(frame: pd.DataFrame, schema: pa.DataFrameSchema) -> pd.DataFrame:
             field = column if column in COLUMNS else "batch"
             key = f"{field}.{rule.split('(')[0]}"
             violations[key] = violations.get(key, 0) + len(cases)
-        raise ContractError(violations) from None
+        raise ContractError(violations, len(frame)) from None
 
 
 def read_source(content: bytes) -> pd.DataFrame:
@@ -140,15 +141,14 @@ def read_source(content: bytes) -> pd.DataFrame:
             violations["batch.extra_columns"] = len(extras)
         for missing in COLUMNS.keys() - set(header):
             violations[f"{missing}.required_column"] = 1
-        if violations:
-            raise ContractError(violations)
-
         records = list(reader)
+        if violations:
+            raise ContractError(violations, len(records))
     except (UnicodeError, csv.Error):
         raise ContractError({"batch.invalid_csv": 1}) from None
 
     if malformed := sum(len(record) != len(header) for record in records):
-        raise ContractError({"batch.invalid_record_width": malformed})
+        raise ContractError({"batch.invalid_record_width": malformed}, len(records))
 
     series = {}
     for column, values in zip(
@@ -177,7 +177,7 @@ def read_source(content: bytes) -> pd.DataFrame:
                 typed_values.append(value)
         series[column] = pd.Series(typed_values, dtype=dtype)
     if violations:
-        raise ContractError(violations)
+        raise ContractError(violations, len(records))
     return validate_source(pd.DataFrame(series))
 
 

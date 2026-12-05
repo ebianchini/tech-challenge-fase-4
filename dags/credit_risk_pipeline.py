@@ -32,7 +32,7 @@ with DAG(
                 '--run-id "$CREDIT_RISK_AIRFLOW_RUN"'
             ),
             cwd=os.getenv("CREDIT_RISK_PROJECT_DIR", "/opt/credit-risk"),
-            env={"CREDIT_RISK_AIRFLOW_RUN": "{{ run_id }}"},
+            env={"CREDIT_RISK_AIRFLOW_RUN": "{{ run_id }}", "CREDIT_RISK_EVENT_ORIGIN": "airflow"},
             append_env=True,
             trigger_rule="all_success",
             skip_on_exit_code=None,

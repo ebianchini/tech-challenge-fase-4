@@ -8,8 +8,8 @@ ser usado para aprovar ou recusar credito.
 
 A Etapa 1 valida o CSV com Pandera, treina e avalia os modelos Dummy e regressão logística e
 publica os artefatos exploratórios no MLflow Tracking. A Etapa 2 simula Data Drift e Concept Drift
-em cenários separados, compara as distribuições e gera relatórios Evidently. A API oferece health
-checks e métricas operacionais.
+em cenários separados, compara as distribuições e gera relatórios Evidently. A Etapa 3 reúne
+métricas da API e dos jobs batch no Prometheus, logs sanitizados no Loki e painéis no Grafana.
 
 O CSV esta em `data/raw/loan_dataset_20000.csv`; segundo informacao do responsavel pelo projeto, a
 origem e o Kaggle. A pagina/autoria exata, licenca, representatividade e permissao de uso ainda nao
@@ -18,9 +18,9 @@ o uso a demonstracao controlada ate a verificacao e aprovacao apropriadas. O dat
 com DVC, nao como conteudo Git. Nenhum remote DVC foi configurado porque o destino AWS e as
 credenciais ainda dependem de decisao.
 
-A imagem Docker da API foi construida e smoke-testada; os servicos Compose iniciaram e seus
-endpoints de saude responderam com sucesso. A readiness da API retorna 503 enquanto nao houver
-modelo carregado, conforme esperado nesta fase.
+A API oferece health checks e métricas operacionais. A readiness retorna 503 enquanto o modelo
+servido estiver indisponível. A execução dos smoke tests em contêineres depende de um Docker
+Engine com suporte a contêineres Linux.
 
 ## Requisitos locais
 
@@ -114,7 +114,8 @@ Para publicar no MLflow do Compose a partir do host, configure a variável abaix
 $env:MLFLOW_TRACKING_URI = 'http://127.0.0.1:5000'
 ```
 
-`publication.json` associa a avaliação, a linhagem e os fingerprints dos modelos ao ID do run.
+`publication.json` associa a avaliação, a linhagem e os fingerprints dos modelos e do split ao ID
+do run. A avaliação e a publicação conferem o hash das posições do split usado no treino.
 `fit/pipelines.zip` contém os dois pipelines serializados, identificados pelos hashes de
 `fit/models.json`. Use os pipelines serializados apenas a partir do diretório de artefatos
 confiável do projeto.
@@ -169,11 +170,14 @@ Em cada cenário, `tests.json` contém as comparações de T0, T1 e T2 com o tre
 Os oito HTML em `reports/drift/{data,concept}/html/` mostram T1 e T2 contra cada referência,
 incluindo as distribuições Evidently, os sinais estatísticos e a tendência T0–T1–T2 de renda,
 emprego, prevalência, escores e métricas de classificação. O Concept Drift identifica os
-rótulos alterados em T1 e T2 como sintéticos. `reports/drift/publication.json` registra os hashes
-e o caminho dos artefatos publicados no mesmo run MLflow do baseline.
+rótulos alterados em T1 e T2 como sintéticos. A geração dos HTML é reproduzível com os mesmos
+dados, parâmetros, código e dependências. Cada HTML identifica a fonte, o split e o modelo.
+`reports/drift/publication.json` registra os hashes e o caminho dos artefatos publicados no mesmo
+run MLflow do baseline.
 
 Para as features numéricas, o PSI usa decis da referência, limites externos abertos e suavização
-de 0,5 por faixa. O KS assintótico compara treino e holdout, com resultados aproximados em
+de 0,5 por faixa. Uma referência constante usa três faixas, abaixo, igual e acima de seu valor.
+O KS assintótico compara treino e holdout, com resultados aproximados em
 colunas com empates. As categorias usam qui-quadrado com V de Cramér quando as frequências
 esperadas permitem. Contra T0, permutações dentro dos pares usam KS para numéricas e variação
 total para categorias. O ajuste de Holm é aplicado aos testes disponíveis em cada combinação
@@ -198,21 +202,105 @@ Interfaces locais:
 O usuario/senha temporarios do Airflow standalone sao gerados pelo servico; consulte
 `docker compose logs airflow`. As portas publicadas estao limitadas a `127.0.0.1`.
 
-No Linux, cAdvisor pode ser iniciado com `just services-up-linux-metrics`. Docker Desktop no
-Windows pode nao expor ao cAdvisor os metadados do host Linux da mesma forma; validar essa
-integracao antes de depender das metricas de infraestrutura. Se metricas do host Windows forem
-necessarias, usar o `windows_exporter` aprovado para o ambiente.
+## Etapa 3 — Observabilidade de pipelines e modelos
 
-## Observabilidade local
+Use Docker Compose 2.23.1 ou superior para os serviços de apoio. A API e o exporter batch
+executam no host, cada um em seu terminal. A configuração de rede de desenvolvimento permite
+que o Docker acesse as portas 8000 e 9100 do host. Restrinja o acesso a essas portas pelo firewall.
 
-Os comandos manuais executam no host. O Compose inicia os serviços de apoio e a DAG é disparada
-manualmente no Airflow.
+```powershell
+just api
+just exporter
+```
 
-Prometheus coleta por scrape direto a API em `host.docker.internal:8000/metrics` e o futuro exporter
-batch em `host.docker.internal:9100/metrics`. A API inicial retorna readiness indisponivel ate que
-um modelo validado seja implementado e carregado. A receita `just api` escuta em `0.0.0.0` para
-permitir o scrape pelo Docker; use-a somente em rede de desenvolvimento confiavel e mantenha as
-regras de firewall do host restritivas.
+Em outro terminal, inicie, confira ou encerre os serviços. Em um host Docker Linux, ative o
+perfil `linux-metrics` com `just services-up-linux-metrics` para incluir o cAdvisor.
+
+```powershell
+just services-up
+just services-status
+just services-down
+```
+
+O Compose inicia os serviços de apoio. Execute os comandos DVC/`just` separadamente ou dispare a
+DAG manualmente pelo Airflow. O Prometheus coleta `/metrics` diretamente da API e do exporter.
+Os destinos padrão são `host.docker.internal:8000` e `host.docker.internal:9100`. Configure
+`CREDIT_RISK_API_TARGET` e `CREDIT_RISK_EXPORTER_TARGET` na `.env` para alterar os destinos.
+As portas publicadas pelo Compose se limitam a `127.0.0.1`. Em Linux, configure `AIRFLOW_UID`
+com o UID do usuário que possui o diretório `logs/` quando usar o Airflow com volume bind.
+[Rede no Docker Desktop](https://docs.docker.com/desktop/features/networking/networking-how-tos) ·
+[Configurações do Compose](https://docs.docker.com/reference/compose-file/configs/)
+
+O painel **Credit Risk · Observabilidade** é provisionado na pasta **Credit Risk** do Grafana.
+Ele mostra disponibilidade dos scrapes, readiness, tráfego e erros HTTP, p95 de latência,
+status, volume e falhas por etapa, drift e a versão mais recente do baseline. Os painéis por
+período comparam T0, T1 e T2 no último relatório sintético concluído. Com cAdvisor, o dashboard
+exibe CPU, memória, mudanças de início e indisponibilidade dos contêineres Linux. A disponibilidade
+dessas métricas no Docker Desktop depende do acesso do cAdvisor aos metadados do Docker. Caso o
+projeto passe a monitorar o host Windows, a fonte prevista é o `windows_exporter`.
+
+| Métrica | Emissor e interpretação |
+| --- | --- |
+| `credit_risk_http_requests_total` | API, contador de requisições por método, rota conhecida e status |
+| `credit_risk_http_request_duration_seconds` | API, histograma de duração em segundos por método e rota |
+| `credit_risk_model_ready` | API, indicador 0/1 por versão de modelo. `unavailable` identifica a fase sem modelo servido |
+| `credit_risk_pipeline_runs_total` | Exporter, contador de tentativas concluídas por etapa e status |
+| `credit_risk_pipeline_last_success` | Exporter, indicador 0/1 para a tentativa mais recente de cada etapa |
+| `credit_risk_pipeline_last_completion_timestamp_seconds` | Exporter, horário UTC Unix de conclusão da última tentativa |
+| `credit_risk_pipeline_duration_seconds` | Exporter, histograma de duração em segundos por etapa |
+| `credit_risk_pipeline_rows_total` | Exporter, registros lidos, aceitos ou rejeitados por etapa. Uma etapa pode ler os mesmos registros para períodos distintos |
+| `credit_risk_data_contract_failures_total` | Exporter, ocorrências de violações por tipo de regra. Uma linha pode violar várias regras |
+| `credit_risk_drift_checks_total` | Exporter, comparações sintéticas por cenário, tipo e resultado |
+| `credit_risk_drift_alerts_total` | Exporter, contador reservado para alertas operacionais. Os cenários sintéticos atuais aparecem em `drift_checks_total` |
+| `credit_risk_drift_default_prevalence`, `credit_risk_drift_unemployed_fraction` | Exporter, frações de inadimplência e desemprego por cenário e período |
+| `credit_risk_drift_pr_auc` | Exporter, PR-AUC de inadimplência por cenário e período |
+| `credit_risk_drift_income_psi_max` | Exporter, maior PSI das duas colunas de renda em relação a T0, por cenário e período |
+| `credit_risk_inference_duration_seconds` | Exporter, histograma em segundos por chamada batch do baseline mais recente |
+| `credit_risk_inference_errors_total` | Exporter, erros batch de contrato de features, inferência ou probabilidades inválidas |
+| `credit_risk_batch_model_info` | Exporter, amostra com o fingerprint do baseline mais recente |
+| `credit_risk_exporter_source_up` | Exporter, indicador 0/1 do último ciclo de ingestão por fonte |
+
+Cada tentativa gera um evento JSONL agregado e atômico em `logs/batch/`. O exporter persiste
+os eventos em `logs/exporter/events.sqlite3` e deduplica pela chave técnica original, inclusive
+após reiniciar. Preserve o SQLite para manter o histórico dos contadores. Os identificadores
+técnicos de eventos e execuções ficam nos registros de operação, fora dos labels Prometheus.
+Use o fingerprint `execution` do evento para correlacionar os estágios com o run do MLflow e o
+manifesto DVC. Os relatórios Evidently, os parâmetros, as métricas de avaliação e a linhagem
+continuam no mesmo run MLflow. Quando o DVC reaproveita um estágio, o exporter preserva as
+métricas da última tentativa executada.
+
+As regras locais do Prometheus sinalizam a última falha de ingestão ou contrato e a
+indisponibilidade de uma fonte batch. O Grafana exibe os alertas ativos. Os resultados dos
+cenários de drift são exploratórios e os limites operacionais aguardam aprovação.
+
+Alloy acompanha os JSONL da API (`logs/api/http.jsonl`) e do batch, incluindo as tarefas executadas
+pelo Airflow. Para os logs nativos dessas tarefas, encaminha somente um resumo de severidade.
+No Grafana Explore, consulte `{job="credit-risk-pipeline"} | json` ou
+`{job="credit-risk-api"} | json`. Os labels de log são fixos por origem. A política de retenção
+e descarte fica sujeita à revisão de governança. [Processamento de logs no Alloy](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.process/)
+
+O workflow `Observability smoke` verifica o lockfile, o lint e os testes e executa os estágios DVC
+com dados sintéticos. O smoke do Compose valida health, scrapes, métricas de contêineres, o
+dashboard e a entrega dos logs da API ao Loki. Ele verifica que a inicialização dos serviços
+deixa o diretório de eventos vazio. Em um passo separado, o CI dispara a DAG com um fixture
+inválido e verifica o bloqueio das tarefas dependentes, o alerta e os logs sanitizados.
+
+### AWS
+
+O transporte opcional usa o grupo `aws-observability`, `CREDIT_RISK_EVENTS_S3_BUCKET` e
+`CREDIT_RISK_EVENTS_S3_PREFIX` nos workers e no exporter. Use IAM do ambiente com `PutObject`
+no prefixo para o produtor e `ListBucket` restrito ao prefixo mais `GetObject` para o exporter.
+O exporter usa a mesma chave de deduplicação e exige um volume persistente para o SQLite.
+As configurações de transporte ficam vazias no ambiente local.
+
+O fragmento `monitoring/aws/prometheus-receiver.yaml` prepara o scrape pull no ADOT. Permanecem
+pendentes a seleção do backend Prometheus, do Grafana e da hospedagem do exporter e do Airflow,
+além da conta, rede, permissões e destino de logs. Após aprovação, associe a saída do ADOT ao
+backend escolhido. Use `CREDIT_RISK_API_LOG_FILE=-` e o driver `awslogs` no ECS para encaminhar
+stdout da API ao CloudWatch Logs. O batch com S3 configurado emite o mesmo resumo sanitizado em
+stdout. A validação do CloudWatch Container Insights em ECS/Fargate depende do ambiente AWS
+provisionado. [Coleta Prometheus com ADOT](https://docs.aws.amazon.com/prometheus/latest/userguide/AMP-onboard-ingest-metrics-OpenTelemetry.html) ·
+[Container Insights para ECS](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/deploy-container-insights-ECS.html)
 
 ## Dados e reproducibilidade
 

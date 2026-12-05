@@ -1,0 +1,7 @@
+FROM busybox:1.37.0-musl AS probe
+
+FROM grafana/loki:3.7.11 AS loki
+COPY --from=probe /bin/busybox /usr/local/bin/busybox
+
+FROM grafana/alloy:v1.22.0 AS alloy
+COPY --from=probe /bin/busybox /usr/local/bin/busybox

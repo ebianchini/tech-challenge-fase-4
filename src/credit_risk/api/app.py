@@ -2,9 +2,11 @@ from fastapi import FastAPI, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 
+from credit_risk.api.observability import observe_http
 from credit_risk.infrastructure.metrics import render_metrics
 
 app = FastAPI(title="Credit Risk API", version="1.0.0")
+app.middleware("http")(observe_http)
 
 
 @app.get("/health/live", include_in_schema=False)

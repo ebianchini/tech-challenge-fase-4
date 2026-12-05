@@ -1,18 +1,58 @@
 local.file_match "credit_risk_logs" {
   path_targets = [
     {
-      "__path__" = "/var/log/credit-risk/*.jsonl",
-      "job"      = "credit-risk",
+      "__path__" = "/var/log/credit-risk/api/*.jsonl",
+      "job"      = "credit-risk-api",
     },
     {
-      "__path__" = "/var/log/airflow/**/*.log",
-      "job"      = "airflow",
+      "__path__" = "/var/log/credit-risk/batch/*.jsonl",
+      "job"      = "credit-risk-pipeline",
     },
   ]
 }
 
 loki.source.file "credit_risk_logs" {
   targets    = local.file_match.credit_risk_logs.targets
+  forward_to = [loki.process.credit_risk_logs.receiver]
+}
+
+loki.process "credit_risk_logs" {
+  stage.label_drop {
+    values = ["filename"]
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+local.file_match "airflow_tasks" {
+  path_targets = [{
+    "__path__" = "/var/log/airflow/dag_id=credit_risk_pipeline/**/attempt=*.log",
+    "job"      = "airflow",
+  }]
+}
+
+loki.source.file "airflow_tasks" {
+  targets    = local.file_match.airflow_tasks.targets
+  forward_to = [loki.process.airflow_tasks.receiver]
+}
+
+loki.process "airflow_tasks" {
+  stage.json {
+    expressions = {level = "level"}
+  }
+  stage.regex {
+    source     = "level"
+    expression = "^(?P<severity>debug|info|warning|error|critical)$"
+  }
+  stage.template {
+    source   = "safe_line"
+    template = "{\"event\":\"airflow_task_log\",\"level\":\"{{ if .severity }}{{ .severity }}{{ else }}unknown{{ end }}\"}"
+  }
+  stage.output {
+    source = "safe_line"
+  }
+  stage.label_drop {
+    values = ["filename"]
+  }
   forward_to = [loki.write.local.receiver]
 }
 

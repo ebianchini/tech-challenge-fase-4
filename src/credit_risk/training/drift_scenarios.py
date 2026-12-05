@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from credit_risk.monitoring.events import record_rows
 from credit_risk.training.artifacts import PipelineError, json_bytes, read_json, sha256, write_json
 from credit_risk.training.contracts import CATEGORICAL_FEATURES, NUMERIC_FEATURES, TARGET
 from credit_risk.training.pipeline import PipelineRun
@@ -70,15 +71,12 @@ class DriftRun:
         self.baseline = baseline
         self.output = output
         self.config = load_config(config)
-        baseline.load("contract.json")
-        evaluated = baseline.load("evaluation.json")
         model, _ = baseline.model_bundle()
-        if evaluated["models"] != model["models"]:
-            raise PipelineError("Drift requires the evaluated baseline artifact")
+        baseline.load_evaluation(model)
         self.model = model["models"]["logistic"]
         identity = {
             "baseline_execution": baseline.execution,
-            "split_sha256": sha256(json_bytes(baseline.load("splits.json")["positions"])),
+            "split_sha256": model["split_sha256"],
             "model_sha256": self.model,
             "drift_config": self.config,
         }
@@ -160,6 +158,19 @@ def distribution(frame: pd.DataFrame) -> dict:
     }
 
 
+def snapshot_metadata(frame: pd.DataFrame, scenario: str, period: str) -> dict:
+    return {
+        "scenario": scenario,
+        "period": period,
+        "rows": len(frame),
+        "snapshot_sha256": frame_hash(frame),
+        "features_sha256": frame_hash(frame.drop(columns=TARGET)),
+        "label_origin": "synthetic_unobserved"
+        if scenario == "concept" and period != "T0"
+        else "source_holdout",
+    }
+
+
 def simulate(run: DriftRun, scenario: str) -> None:
     partitions = run.baseline.partitions()
     holdout = partitions["test"]
@@ -175,22 +186,16 @@ def simulate(run: DriftRun, scenario: str) -> None:
         run.save(
             f"{scenario}/manifests/{period}.json",
             {
-                "scenario": scenario,
-                "period": period,
-                "rows": len(frame),
+                **snapshot_metadata(frame, scenario, period),
                 "reference": reference,
                 "holdout_sha256": origin,
-                "snapshot_sha256": frame_hash(frame),
-                "features_sha256": frame_hash(frame.drop(columns=TARGET)),
-                "label_origin": "synthetic_unobserved"
-                if scenario == "concept" and period != "T0"
-                else "source_holdout",
                 "transformation": plan,
                 "before": before,
                 "after": distribution(frame),
                 "limitation": LIMITATION,
             },
         )
+    record_rows(len(holdout))
 
 
 def verified_snapshots(run: DriftRun, holdout: pd.DataFrame, scenario: str):
@@ -198,10 +203,11 @@ def verified_snapshots(run: DriftRun, holdout: pd.DataFrame, scenario: str):
     for period, plan in period_plans(holdout, scenario, run.config).items():
         manifest = run.load(f"{scenario}/manifests/{period}.json")
         frame = snapshot(holdout, scenario, plan)
-        if (
-            manifest["holdout_sha256"] != origin
-            or manifest["snapshot_sha256"] != frame_hash(frame)
-            or manifest["transformation"] != plan
-        ):
+        expected = {
+            **snapshot_metadata(frame, scenario, period),
+            "holdout_sha256": origin,
+            "transformation": plan,
+        }
+        if any(manifest.get(key) != value for key, value in expected.items()):
             raise PipelineError(f"Drift snapshot does not match its manifest ({scenario}/{period})")
         yield period, manifest, frame
