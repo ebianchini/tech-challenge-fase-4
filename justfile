@@ -39,6 +39,9 @@ detect-drift:
 report-drift:
     uv run --group training credit-risk report-drift
 
+publish-drift:
+    uv run --group training credit-risk publish-pipeline
+
 dvc-status:
     uv run --group training dvc status
 

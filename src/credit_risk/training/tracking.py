@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 from tempfile import gettempdir
+from typing import TYPE_CHECKING
 
 from filelock import FileLock
 from mlflow import MlflowClient
@@ -11,11 +12,14 @@ from mlflow.entities import Metric, Param
 from credit_risk.training.artifacts import PipelineError, json_bytes, sha256
 from credit_risk.training.pipeline import PipelineRun
 
+if TYPE_CHECKING:
+    from credit_risk.training.drift_scenarios import DriftRun
+
 EXPERIMENT = "credit-risk-stage1"
 LOCAL_TRACKING = Path(".mlflow")
 
 
-def publish(run: PipelineRun, tracking_uri: str | None, *, include_drift: bool) -> str:
+def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | None" = None) -> str:
     run.load("contract.json")
     evaluation = run.load("evaluation.json")
     manifest, _ = run.model_bundle()
@@ -37,40 +41,13 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, include_drift: bool) 
         for metric, value in report["metrics"].items()
     }
 
-    if include_drift:
-        for scenario in ("data", "concept"):
-            path = f"drift/{scenario}"
-            scores = run.load(f"{path}/scores.json")
-            if (
-                scores["model"] != models["logistic"]
-                or run.load(f"{path}/tests.json")["model"] != models["logistic"]
-            ):
-                raise PipelineError("Drift outputs refer to a different model artifact")
-            files.extend(
-                f"{path}/{name}" for name in ("scenario.json", "scores.json", "tests.json")
-            )
-            files.extend(
-                f"{path}/{period}-vs-{reference}.html"
-                for period in ("T1", "T2")
-                for reference in ("train", "T0")
-            )
-            for period, results in scores["results"].items():
-                prefix = f"drift.{scenario}.{period}"
-                metrics[f"{prefix}.default_prevalence"] = results["default_prevalence"]
-                metrics.update(
-                    {
-                        f"{prefix}.{metric}": value
-                        for metric, value in results["evaluation"]["metrics"].items()
-                    }
-                )
-
     key = sha256(
         json_bytes(
             {
                 "execution": run.execution,
                 "models": models,
                 "metrics": metrics,
-                "drift": include_drift,
+                "drift": False,
             }
         )
     )
@@ -134,6 +111,77 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, include_drift: bool) 
                 client.log_artifact(run_id, str(run.output / artifact), artifact_path=parent)
             client.set_terminated(run_id)
 
-    receipt = "drift/publication.json" if include_drift else "publication.json"
-    run.save(receipt, {"mlflow_run_id": run_id, "publication_key": key, "models": models})
+        receipt = {"mlflow_run_id": run_id, "publication_key": key, "models": models}
+        run.save("publication.json", receipt)
+        if drift is not None:
+            publish_drift(client, record, drift, receipt)
     return run_id
+
+
+def publish_drift(client: MlflowClient, record, drift: "DriftRun", baseline_receipt: dict) -> None:
+    from credit_risk.training.drift_scenarios import PERIODS, SCENARIOS
+
+    if drift.model != baseline_receipt["models"]["logistic"]:
+        raise PipelineError("Drift reports belong to a different baseline run")
+
+    metrics = {}
+    files = {}
+    for scenario in SCENARIOS:
+        scores = drift.load(f"{scenario}/scores.json")
+        tests = drift.load(f"{scenario}/tests.json")
+        if scores["model"] != drift.model or tests["model"] != drift.model:
+            raise PipelineError("Drift outputs refer to a different model artifact")
+        artifacts = [f"{scenario}/scores.json", f"{scenario}/tests.json"]
+        for period in PERIODS:
+            manifest_path = f"{scenario}/manifests/{period}.json"
+            manifest = drift.load(manifest_path)
+            results = scores["results"][period]
+            if manifest["snapshot_sha256"] != results["snapshot_sha256"]:
+                raise PipelineError("Drift outputs refer to a different snapshot")
+            artifacts.append(manifest_path)
+            prefix = f"{scenario}.{period}"
+            metrics[f"{prefix}.default_prevalence"] = results["default_prevalence"]
+            metrics[f"{prefix}.unemployed_fraction"] = results["unemployed_fraction"]
+            metrics.update(
+                {
+                    f"{prefix}.{name}": value
+                    for name, value in results["evaluation"]["metrics"].items()
+                }
+            )
+        files.update({name: sha256((drift.output / name).read_bytes()) for name in artifacts})
+        for period in PERIODS[1:]:
+            for reference in ("train", "T0"):
+                name = f"{scenario}/html/{period}-vs-{reference}.html"
+                digest = sha256((drift.output / name).read_bytes())
+                if digest != tests["reports_sha256"].get(name):
+                    raise PipelineError("Drift HTML fingerprint mismatch")
+                files[name] = digest
+
+    artifact_id = sha256(json_bytes(files))
+    prefix = f"drift/{artifact_id}"
+    completion_tag = f"drift.publication.{artifact_id}"
+    run_id = record.info.run_id
+    if client.get_run(run_id).data.tags.get(completion_tag) != "complete":
+        client.log_batch(
+            run_id,
+            metrics=[
+                Metric(f"drift.{artifact_id[:16]}.{key}", value, record.info.start_time, 0)
+                for key, value in metrics.items()
+                if value is not None
+            ],
+        )
+        for name in files:
+            client.log_artifact(
+                run_id,
+                str(drift.output / name),
+                artifact_path=f"{prefix}/{Path(name).parent.as_posix()}",
+            )
+        client.set_tag(run_id, completion_tag, "complete")
+    drift.save(
+        "publication.json",
+        {
+            **baseline_receipt,
+            "artifact_path": prefix,
+            "artifacts_sha256": files,
+        },
+    )

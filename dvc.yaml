@@ -47,3 +47,58 @@ stages:
       - reports/stage1/publication.json:
           cache: false
           persist: true
+  simulate_data_drift:
+    cmd: python -m credit_risk.training.cli simulate-data-drift
+    deps:
+      - reports/stage1/evaluation.json
+    params:
+      - drift.json:
+    outs:
+      - reports/drift/data/manifests:
+          persist: true
+  simulate_concept_drift:
+    cmd: python -m credit_risk.training.cli simulate-concept-drift
+    deps:
+      - reports/stage1/evaluation.json
+    params:
+      - drift.json:
+    outs:
+      - reports/drift/concept/manifests:
+          persist: true
+  score_drift:
+    cmd: python -m credit_risk.training.cli score-scenarios
+    deps:
+      - reports/drift/data/manifests
+      - reports/drift/concept/manifests
+    outs:
+      - reports/drift/data/scores.json:
+          persist: true
+      - reports/drift/concept/scores.json:
+          persist: true
+  report_drift:
+    cmd: python -m credit_risk.training.cli report-drift
+    deps:
+      - reports/drift/data/scores.json
+      - reports/drift/concept/scores.json
+    outs:
+      - reports/drift/data/tests.json:
+          persist: true
+      - reports/drift/concept/tests.json:
+          persist: true
+      - reports/drift/data/html:
+          persist: true
+      - reports/drift/concept/html:
+          persist: true
+  publish_drift:
+    cmd: python -m credit_risk.training.cli publish-pipeline
+    deps:
+      - reports/stage1/publication.json
+      - reports/drift/data/tests.json
+      - reports/drift/concept/tests.json
+      - reports/drift/data/html
+      - reports/drift/concept/html
+    always_changed: true
+    outs:
+      - reports/drift/publication.json:
+          cache: false
+          persist: true

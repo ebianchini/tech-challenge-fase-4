@@ -1,0 +1,14 @@
+{
+  "version": "1.0",
+  "seed": 42,
+  "data_basis_points": [250, 500],
+  "concept_basis_points": [500, 1000],
+  "paired_resamples": 1999,
+  "exploratory_alpha": 0.05,
+  "operational_thresholds": {
+    "review_reference": null,
+    "psi_minimum": null,
+    "adjusted_p_maximum": null,
+    "pr_auc_drop_minimum": null
+  }
+}

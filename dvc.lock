@@ -9,9 +9,9 @@ stages:
       size: 2611038
     - path: src/credit_risk/training
       hash: md5
-      md5: 4ee1e726cf11d805aa309e1733754f44.dir
-      size: 42308
-      nfiles: 8
+      md5: d7b135b9027718e0c18429568d2a3104.dir
+      size: 61344
+      nfiles: 10
     - path: uv.lock
       hash: md5
       md5: 2e2dd3afc265e0a151bc7eecbb14e40e
@@ -24,39 +24,39 @@ stages:
     outs:
     - path: reports/stage1/contract.json
       hash: md5
-      md5: e2f0a7b9b7fa62d36c0fd45c521e6969
+      md5: 7157f6fc1e89af2c0d3c6dcbee29b304
       size: 5939
     - path: reports/stage1/profile.json
       hash: md5
-      md5: eb3d22f386d0534a82fc193558707b9a
+      md5: 972a6997d8c7586c5e1751be2fa5d71f
       size: 9872
   split:
     cmd: python -m credit_risk.training.cli create-splits
     deps:
     - path: reports/stage1/contract.json
       hash: md5
-      md5: e2f0a7b9b7fa62d36c0fd45c521e6969
+      md5: 7157f6fc1e89af2c0d3c6dcbee29b304
       size: 5939
     - path: reports/stage1/profile.json
       hash: md5
-      md5: eb3d22f386d0534a82fc193558707b9a
+      md5: 972a6997d8c7586c5e1751be2fa5d71f
       size: 9872
     outs:
     - path: reports/stage1/splits.json
       hash: md5
-      md5: 383884b1ad5427c92ef6ee9adebfcbc9
+      md5: a57e75d942f42377c13df5869035633d
       size: 255197
   fit:
     cmd: python -m credit_risk.training.cli fit-baseline
     deps:
     - path: reports/stage1/splits.json
       hash: md5
-      md5: 383884b1ad5427c92ef6ee9adebfcbc9
+      md5: a57e75d942f42377c13df5869035633d
       size: 255197
     outs:
     - path: reports/stage1/fit/models.json
       hash: md5
-      md5: d9fcd1a23ac14e678bd8a9a19ae46365
+      md5: 5c968a6405bc3dd021bcf10c7c1ecd20
       size: 6702
     - path: reports/stage1/fit/pipelines.zip
       hash: md5
@@ -67,7 +67,7 @@ stages:
     deps:
     - path: reports/stage1/fit/models.json
       hash: md5
-      md5: d9fcd1a23ac14e678bd8a9a19ae46365
+      md5: 5c968a6405bc3dd021bcf10c7c1ecd20
       size: 6702
     - path: reports/stage1/fit/pipelines.zip
       hash: md5
@@ -75,22 +75,164 @@ stages:
       size: 7025
     - path: reports/stage1/splits.json
       hash: md5
-      md5: 383884b1ad5427c92ef6ee9adebfcbc9
+      md5: a57e75d942f42377c13df5869035633d
       size: 255197
     outs:
     - path: reports/stage1/evaluation.json
       hash: md5
-      md5: 611540e199f204bdbc1f4ae7bf8f280a
+      md5: 5450b7a5f69925034adf1387d449441d
       size: 11518
   publish:
     cmd: python -m credit_risk.training.cli publish-baseline
     deps:
     - path: reports/stage1/evaluation.json
       hash: md5
-      md5: 611540e199f204bdbc1f4ae7bf8f280a
+      md5: 5450b7a5f69925034adf1387d449441d
       size: 11518
     outs:
     - path: reports/stage1/publication.json
       hash: md5
-      md5: 4499b7ed8b5bd01c15209cdf8c0cadae
+      md5: a5ff00ff796d1ef20095cb4f6403b743
       size: 6228
+  simulate_data_drift:
+    cmd: python -m credit_risk.training.cli simulate-data-drift
+    deps:
+    - path: reports/stage1/evaluation.json
+      hash: md5
+      md5: 5450b7a5f69925034adf1387d449441d
+      size: 11518
+    params:
+      drift.json:
+        concept_basis_points:
+        - 500
+        - 1000
+        data_basis_points:
+        - 250
+        - 500
+        exploratory_alpha: 0.05
+        operational_thresholds:
+          review_reference:
+          psi_minimum:
+          adjusted_p_maximum:
+          pr_auc_drop_minimum:
+        paired_resamples: 1999
+        seed: 42
+        version: '1.0'
+    outs:
+    - path: reports/drift/data/manifests
+      hash: md5
+      md5: c36416b64c9571d01e638138b8e98bc5.dir
+      size: 54413
+      nfiles: 3
+  simulate_concept_drift:
+    cmd: python -m credit_risk.training.cli simulate-concept-drift
+    deps:
+    - path: reports/stage1/evaluation.json
+      hash: md5
+      md5: 5450b7a5f69925034adf1387d449441d
+      size: 11518
+    params:
+      drift.json:
+        concept_basis_points:
+        - 500
+        - 1000
+        data_basis_points:
+        - 250
+        - 500
+        exploratory_alpha: 0.05
+        operational_thresholds:
+          review_reference:
+          psi_minimum:
+          adjusted_p_maximum:
+          pr_auc_drop_minimum:
+        paired_resamples: 1999
+        seed: 42
+        version: '1.0'
+    outs:
+    - path: reports/drift/concept/manifests
+      hash: md5
+      md5: ad2cdf9994d00860c0c53860df159e07.dir
+      size: 57122
+      nfiles: 3
+  score_drift:
+    cmd: python -m credit_risk.training.cli score-scenarios
+    deps:
+    - path: reports/drift/concept/manifests
+      hash: md5
+      md5: ad2cdf9994d00860c0c53860df159e07.dir
+      size: 57122
+      nfiles: 3
+    - path: reports/drift/data/manifests
+      hash: md5
+      md5: c36416b64c9571d01e638138b8e98bc5.dir
+      size: 54413
+      nfiles: 3
+    outs:
+    - path: reports/drift/concept/scores.json
+      hash: md5
+      md5: 1d393fde5b8340ae3a295993c0fbaeca
+      size: 16257
+    - path: reports/drift/data/scores.json
+      hash: md5
+      md5: 7a3cb58e6177df0204964286e909ffe6
+      size: 16267
+  report_drift:
+    cmd: python -m credit_risk.training.cli report-drift
+    deps:
+    - path: reports/drift/concept/scores.json
+      hash: md5
+      md5: 1d393fde5b8340ae3a295993c0fbaeca
+      size: 16257
+    - path: reports/drift/data/scores.json
+      hash: md5
+      md5: 7a3cb58e6177df0204964286e909ffe6
+      size: 16267
+    outs:
+    - path: reports/drift/concept/html
+      hash: md5
+      md5: ecf6054163c9d95d7e4c3246b69498df.dir
+      size: 15341371
+      nfiles: 4
+    - path: reports/drift/concept/tests.json
+      hash: md5
+      md5: 37dbff8bf9a88ae9edce5f13f01137a1
+      size: 86306
+    - path: reports/drift/data/html
+      hash: md5
+      md5: e1cdc74074bbc59652e6280d98df2fcb.dir
+      size: 15302042
+      nfiles: 4
+    - path: reports/drift/data/tests.json
+      hash: md5
+      md5: 0abb024d64eb11a153babad0e6cae8d1
+      size: 84012
+  publish_drift:
+    cmd: python -m credit_risk.training.cli publish-pipeline
+    deps:
+    - path: reports/drift/concept/html
+      hash: md5
+      md5: ecf6054163c9d95d7e4c3246b69498df.dir
+      size: 15341371
+      nfiles: 4
+    - path: reports/drift/concept/tests.json
+      hash: md5
+      md5: 37dbff8bf9a88ae9edce5f13f01137a1
+      size: 86306
+    - path: reports/drift/data/html
+      hash: md5
+      md5: e1cdc74074bbc59652e6280d98df2fcb.dir
+      size: 15302042
+      nfiles: 4
+    - path: reports/drift/data/tests.json
+      hash: md5
+      md5: 0abb024d64eb11a153babad0e6cae8d1
+      size: 84012
+    - path: reports/stage1/publication.json
+      hash: md5
+      md5: a5ff00ff796d1ef20095cb4f6403b743
+      size: 6228
+    outs:
+    - path: reports/drift/publication.json
+      hash: md5
+      md5: 110f6fd7a37f138d3bac1637641a25db
+      size: 8847

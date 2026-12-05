@@ -30,9 +30,10 @@ TASKS = (
     "detect-drift",
     "publish-pipeline",
 )
+DEFAULT_OUTPUT = Path("reports/stage1")
 
 
-def execute(task: str, run: "PipelineRun", tracking_uri: str | None) -> dict:
+def execute(task: str, run: "PipelineRun", tracking_uri: str | None, drift_config: Path) -> dict:
     if task in {"validate-contract", "validate-data", "train"}:
         run.validate()
     if task in {"profile-data", "validate-data", "train"}:
@@ -43,25 +44,43 @@ def execute(task: str, run: "PipelineRun", tracking_uri: str | None) -> dict:
         run.fit()
     if task in {"evaluate-baseline", "train"}:
         run.evaluate()
-    if task in {"publish-baseline", "publish-pipeline", "train"}:
+    if task in {"publish-baseline", "train"}:
         from credit_risk.training.tracking import publish
 
-        return {
-            "mlflow_run_id": publish(run, tracking_uri, include_drift=task == "publish-pipeline")
-        }
-    if task.startswith("simulate-"):
-        from credit_risk.training.drift import SCENARIOS, simulate
+        return {"mlflow_run_id": publish(run, tracking_uri)}
+    if task.startswith("simulate-") or task in {
+        "score-scenarios",
+        "detect-drift",
+        "report-drift",
+        "publish-pipeline",
+    }:
+        from credit_risk.training.drift_scenarios import SCENARIOS, DriftRun, simulate
 
-        for scenario in SCENARIOS:
-            if task in {"simulate-drift", f"simulate-{scenario}-drift"}:
-                simulate(run, scenario)
-    if task in {"score-scenarios", "detect-drift", "report-drift"}:
-        from credit_risk.training.drift import generate_reports, score_scenarios
+        output = (
+            Path("reports/drift")
+            if run.output.resolve() == DEFAULT_OUTPUT.resolve()
+            else run.output / "drift"
+        )
+        drift = DriftRun(run, output, drift_config)
+        if task.startswith("simulate-"):
+            for scenario in SCENARIOS:
+                if task in {"simulate-drift", f"simulate-{scenario}-drift"}:
+                    simulate(drift, scenario)
+        elif task == "publish-pipeline":
+            from credit_risk.training.tracking import publish
 
-        if task in {"score-scenarios", "detect-drift"}:
-            score_scenarios(run)
-        if task in {"detect-drift", "report-drift"}:
-            generate_reports(run)
+            return {
+                "mlflow_run_id": publish(run, tracking_uri, drift=drift),
+                "drift_execution": drift.execution,
+            }
+        else:
+            from credit_risk.training.drift import generate_reports, score_scenarios
+
+            if task in {"score-scenarios", "detect-drift"}:
+                score_scenarios(drift)
+            if task in {"detect-drift", "report-drift"}:
+                generate_reports(drift)
+        return {"drift_execution": drift.execution}
     return {}
 
 
@@ -69,8 +88,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="credit-risk")
     parser.add_argument("task", choices=TASKS)
     parser.add_argument("--source", type=Path, default=Path("data/raw/loan_dataset_20000.csv"))
-    parser.add_argument("--output", type=Path, default=Path("reports/stage1"))
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--params", type=Path, default=Path("params.json"))
+    parser.add_argument("--drift-config", type=Path, default=Path("drift.json"))
     parser.add_argument("--tracking-uri")
     parser.add_argument(
         "--run-id", help="Use a separate output directory for this orchestration run"
@@ -88,7 +108,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         with FileLock(lock_path, timeout=60):
             run = PipelineRun(args.source, output, args.params)
-            result = execute(args.task, run, args.tracking_uri)
+            result = execute(args.task, run, args.tracking_uri, args.drift_config)
     except ContractError as error:
         print(
             json.dumps(
