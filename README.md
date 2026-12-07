@@ -10,6 +10,8 @@ A Etapa 1 valida o CSV com Pandera, treina e avalia os modelos Dummy e regressã
 publica os artefatos exploratórios no MLflow Tracking. A Etapa 2 simula Data Drift e Concept Drift
 em cenários separados, compara as distribuições e gera relatórios Evidently. A Etapa 3 reúne
 métricas da API e dos jobs batch no Prometheus, logs sanitizados no Loki e painéis no Grafana.
+A Etapa 4 documenta o tratamento de dados, os controles de privacidade e as hipóteses causais
+do protótipo.
 
 O CSV esta em `data/raw/loan_dataset_20000.csv`; segundo informacao do responsavel pelo projeto, a
 origem e o Kaggle. A pagina/autoria exata, licenca, representatividade e permissao de uso ainda nao
@@ -315,7 +317,192 @@ uv run --group training dvc commit data/raw/loan_dataset_20000.csv.dvc
 O destino remoto, os acessos e a retenção dependem da decisão de armazenamento AWS. Mantenha
 dados, credenciais e `.env` fora do Git.
 
-## Governanca
+## Etapa 4 — Governança, privacidade e análise causal
 
-O plano de governanca, privacidade LGPD, retencao, base legal e limites da analise causal sera
-consolidado nesta documentacao na etapa 4, sem presumir decisoes juridicas ou causais.
+### Finalidade e condição de liberação
+
+O protótipo serve para demonstrar validação de qualidade, treinamento de um baseline e detecção
+de mudanças simuladas em ambiente controlado. Use fixtures sintéticos em testes e no CI. O score
+exploratório fica restrito à avaliação offline. Qualquer uso para aprovar, recusar ou precificar
+crédito, processar dados reais de solicitantes ou iniciar um piloto depende de liberação formal
+do controlador. A API atual oferece health checks e métricas, e o baseline fica no MLflow
+Tracking em caráter exploratório, sem promoção para serving.
+
+**Base legal, jurisdição, responsáveis e prazos de retenção estão pendentes de aprovação.** Antes
+da liberação, o controlador deve validar com a assessoria jurídica a origem, licença e permissão
+de uso do dataset, a finalidade e a base legal de cada tratamento, a necessidade dos campos, os
+papéis e acessos, o atendimento aos titulares, a retenção e a resposta a incidentes. Risco de
+Crédito e Privacidade devem aprovar a validação temporal, a avaliação de equidade e os critérios de
+uso. Enquanto as aprovações estiverem pendentes, mantenha dados reais de solicitantes fora da
+ingestão e a promoção do modelo bloqueada. O CLI verifica esquema e identidade do arquivo. A
+liberação de uma fonte é responsabilidade de quem administra o acesso ao ambiente. [Lei Geral de Proteção de Dados Pessoais](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709compilado.htm)
+
+### Inventário e classificação dos dados
+
+O cabeçalho do CSV referenciado pelo DVC contém os 22 campos abaixo. A inspeção do arquivo e o
+contrato estrito permitem verificar a ausência de colunas de nome, CPF, endereço, e-mail, telefone
+e identificadores de pessoa ou de solicitação. A procedência informada é Kaggle e a cadeia de
+coleta ainda precisa ser verificada. As exclusões indicadas ocorrem na seleção de features. Os
+atributos de origem continuam no CSV e podem aparecer nas estatísticas agregadas do perfil.
+[Ponteiro DVC](data/raw/loan_dataset_20000.csv.dvc) · [Contrato Pandera](src/credit_risk/training/contracts.py)
+
+| Campos | Classificação operacional | Finalidade e uso atual |
+| --- | --- | --- |
+| `age`, `gender`, `marital_status`, `education_level` | Demográficos de acesso restrito pelo risco de discriminação e reidentificação | Validação do CSV e perfil agregado. Excluídos do baseline. Auditoria de equidade condicionada a aprovação e acesso segregado. |
+| `annual_income`, `monthly_income`, `employment_status`, `debt_to_income_ratio` | Socioeconômicos e financeiros de acesso restrito | Preditores provisórios para avaliação offline. Renda e vínculo de emprego também integram o cenário de Data Drift. |
+| `credit_score`, `num_of_open_accounts`, `total_credit_limit`, `delinquency_history`, `public_records`, `num_of_delinquencies` | Histórico e indicadores de crédito de acesso restrito | Preditores provisórios. Confirmar a semântica, a origem e a data de cada consulta ou cálculo. |
+| `loan_amount`, `loan_term`, `loan_purpose` | Dados de solicitação ou contrato de acesso restrito | Preditores provisórios. Confirmar se valor e prazo correspondem ao pedido original. Restringir o uso de finalidade, que inclui a categoria `Medical`. |
+| `interest_rate`, `installment`, `grade_subgrade` | Condições e classificação de risco de acesso restrito | Excluídos do baseline pelo risco de refletir precificação ou decisão anterior. |
+| `current_balance` | Saldo financeiro de acesso restrito | Excluído até confirmar o momento da medição e se o saldo inclui o empréstimo em análise. |
+| `loan_paid_back` | Resultado de pagamento de acesso restrito | Alvo de treino e avaliação. `0` indica inadimplência e `1` indica pagamento segundo o dicionário informado. A maturação e a origem dos rótulos precisam ser confirmadas. |
+
+Combinações de idade, renda e histórico de crédito podem permitir reidentificação. A classificação
+da tabela orienta acesso e minimização. A condição de dado pessoal ou sensível na LGPD depende do
+contexto, inclusive de inferências possíveis a partir de categorias como `Medical`. Trate a fonte
+e os artefatos vinculáveis como restritos até avaliação de reidentificação e revisão jurídica.
+Hashes, posições de linhas e IDs de execução servem à rastreabilidade. A posição de uma linha
+pode ser vinculada ao CSV quando se tem acesso à fonte. Se uma finalidade aprovada exigir vincular
+registros, use pseudônimos sem significado próprio e guarde a tabela de correspondência em um
+ambiente separado, criptografado e com acesso auditado. [LGPD, arts. 5º e 12](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709compilado.htm)
+
+### Fluxo, acesso e controles de privacidade
+
+| Fluxo e destinos | Proteção aplicada e acesso necessário |
+| --- | --- |
+| CSV e cache DVC → Pandera → treino, validação e holdout | O Git guarda o ponteiro DVC. O CSV e o cache ficam no ambiente de trabalho, sem remote DVC configurado. O contrato rejeita colunas extras e comunica falhas por regra e contagem. O treino usa 13 features e o alvo, e o preprocessamento é ajustado apenas no treino. Reserve o acesso à fonte e ao cache para quem executa ou audita o pipeline. |
+| Batch local ou Airflow → `reports/`, DVC e MLflow | Partições, snapshots e predições individuais são processados em memória. `splits.json` e manifestos conservam posições de linhas, e os HTML e JSON publicam resumos estatísticos, como distribuições e extremos. O MLflow armazena uma cópia dos artefatos publicados e do modelo serializado. Restrinja download e compartilhamento. Antes de divulgar resumos, revise recortes pequenos, extremos e vínculos com a fonte. |
+| API e batch → JSONL → Alloy/Loki e exporter/Prometheus → Grafana | A telemetria estruturada da aplicação usa rotas conhecidas, estados, contagens e durações, sem corpo HTTP, query, credenciais, features nem scores individuais. Alloy encaminha uma versão reduzida à severidade para os logs nativos de tarefas Airflow. Os logs originais de tarefa permanecem no volume do Airflow e exigem acesso restrito. Perfis do Grafana para operação precisam apenas de painéis e logs sanitizados. |
+| Transporte previsto na AWS | O transporte opcional para S3 foi implementado para resumos batch sanitizados. Permissões por prefixo, coleta ADOT e encaminhamento para CloudWatch dependem da implantação. A implantação deve separar acessos a telemetria, dados, modelos e administração. |
+
+**Privacy by Design.** A validação na entrada, a seleção explícita de features e a sanitização na
+emissão limitam os dados usados para cada finalidade. Reconstruir os snapshots em memória evita
+cópias de linhas em disco. O CI usa dados sintéticos. A imagem da API usa usuário não privilegiado.
+Use modelos serializados
+somente a partir do armazenamento confiável do projeto. [Pipeline DVC](dvc.yaml) · [CI](.github/workflows/observability.yml) · [Dockerfile](Dockerfile)
+
+**Privacy by Default.** As portas publicadas pelo Compose estão restritas ao loopback. API e
+exporter no host escutam nas interfaces de rede para o scrape pelo Docker, com acesso a restringir
+pelo firewall. O Loki local opera sem autenticação e os serviços locais são de desenvolvimento.
+Para ambientes compartilhados, exigir acesso negado por padrão, identidades por função, privilégios
+mínimos e revisão de acessos. Proteger endpoints, armazenamento e backups com autenticação,
+TLS, criptografia em repouso e gestão de segredos. Treino e orquestração precisam ler a fonte. A
+operação lê telemetria e a administração controla acesso, retenção e descarte. [Compose](docker-compose.yml) · [Configuração Loki](monitoring/loki/config.yml)
+
+### Responsabilidades, auditoria e resposta a incidentes
+
+- **Controlador.** Define finalidade, dados autorizados, base legal, retenção, compartilhamentos e
+  critérios de liberação. Mantém o registro das operações, responde aos titulares e avalia a
+  necessidade de relatório de impacto com Privacidade e assessoria jurídica.
+- **Operador, quando houver.** Executa ingestão, processamento e guarda conforme as instruções
+  documentadas do controlador. Restringe e registra os acessos sob sua responsabilidade, apoia
+  o descarte e informa incidentes ao controlador.
+- **Encarregado e áreas de apoio.** O encarregado, conforme a obrigação aplicável, orienta o
+  tratamento e atua como canal com titulares e ANPD. Segurança executa a contenção e a investigação.
+  Privacidade, Jurídico e Risco de Crédito revisam as autorizações do ambiente e do modelo.
+
+A designação formal das pessoas ou organizações responsáveis, seus contatos e os acessos por função
+fica pendente de aprovação. As definições acima orientam a designação. [Guia da ANPD sobre agentes de tratamento e encarregado](https://www.gov.br/anpd/pt-br/centrais-de-conteudo/materiais-educativos-e-publicacoes/guia-orientativo-para-definicoes-dos-agentes-de-tratamento-de-dados-pessoais-e-do-encarregado)
+
+**Auditoria.** DVC e MLflow registram linhagem do dataset, split, versão do código, modelo e
+artefatos. Antes do piloto, o controlador deve estabelecer uma trilha protegida de concessões e
+revogações de acesso, leituras, downloads, mudanças de permissões, aprovações e descartes, com
+responsável, data e referência do recurso. Os logs operacionais atuais cobrem a execução e a saúde
+dos serviços. [Publicação no MLflow](src/credit_risk/training/tracking.py)
+
+**Incidente.** Quem identificar exposição deve acionar Segurança e Privacidade pelo canal a
+designar. A equipe deve conter o acesso, preservar evidências restritas, identificar os dados e
+titulares possivelmente afetados e registrar as medidas tomadas. O operador informa o controlador
+sem demora injustificada. O controlador avalia risco ou dano relevante com o encarregado e a
+assessoria jurídica e comunica a ANPD e os titulares quando exigido, no prazo aplicável. Após a
+contenção, registre correções e verifique o retorno seguro da operação. [Comunicação de incidente de segurança à ANPD](https://www.gov.br/anpd/pt-br/canais_atendimento/agente-de-tratamento/comunicado-de-incidente-de-seguranca-cis)
+
+### Retenção e descarte
+
+Os **prazos de todos os itens abaixo estão pendentes**. O plano propõe os eventos a partir dos
+quais contar a retenção e os mecanismos de descarte. Antes do piloto, o controlador deve aprovar
+com a assessoria jurídica os eventos, prazos, exceções de conservação, responsáveis e evidências
+por ambiente. Retenções padrão dos serviços precisam ser revisadas. [LGPD, arts. 15 e 16](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709compilado.htm)
+
+| Dados e cópias | Evento inicial proposto | Mecanismo de descarte a validar |
+| --- | --- | --- |
+| CSV, cache DVC e eventual remote S3 | Encerramento da finalidade ou retirada da versão | Remover as cópias do workspace e inventariar referências e projetos que compartilham o cache antes da limpeza DVC. No S3, incluir versões anteriores e réplicas. |
+| Manifestos, perfis, sumários e relatórios HTML | Encerramento da avaliação correspondente | Eliminar arquivos de `reports/`, saídas por execução do Airflow, cópias no MLflow, caches DVC e exports autorizados. |
+| Runs, bundles de modelos e metadados no MLflow | Encerramento do experimento ou retirada da versão aprovada | Desativar uso, identificar dependências e aliases quando aplicável e concluir a remoção permanente de metadados e artefatos. Verificar o armazenamento de artefatos após a operação. |
+| Eventos JSONL, SQLite do exporter, logs nativos Airflow, Loki e eventual CloudWatch | Geração do evento | Aplicar rotação e expiração coordenadas no host, volumes, Loki, exporter e destinos AWS. Conferir resumos replicados, checkpoints e cópias exportadas. |
+| Métricas Prometheus e de eventual backend gerenciado | Geração da amostra | Configurar expiração da série conforme o ambiente e verificar cópias exportadas ou replicadas. |
+| Backups e cópias temporárias de qualquer classe | Evento da classe de origem e ciclo aprovado de backup | Aplicar a política aprovada a backups e réplicas. Se houver conservação obrigatória, restringir a restauração e reaplicar descartes ao restaurar. |
+
+A execução do descarte exige aprovação, inventário das cópias e registro da verificação de remoção
+ou de exceção autorizada. `just services-down` preserva os volumes do Compose. A marcação de
+exclusão no MLflow ou em bucket S3 versionado pode deixar
+cópias recuperáveis. [Limpeza do DVC](https://doc.dvc.org/command-reference/gc) · [Limpeza do MLflow](https://mlflow.org/docs/latest/api_reference/cli.html#gc) · [Retenção do Loki](https://grafana.com/docs/loki/latest/operations/storage/retention/) · [Versões de objetos no S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html)
+
+### Hipóteses causais e limites de uso
+
+O grafo organiza hipóteses na ordem de ocorrência, da solicitação ao pagamento. `M0` e `M1`
+representam contextos econômicos de momentos diferentes. `F` é a capacidade de pagamento durante
+o contrato, uma variável que o CSV não observa. `S` representa a hipótese de seleção por
+elegibilidade e aceite, cuja presença na fonte precisa ser verificada. `Y` é o desfecho de
+inadimplência após a janela de observação.
+
+```mermaid
+flowchart LR
+    M0["Contexto econômico na originação<br/>emprego, inflação e juros"]
+    P["Perfil na solicitação<br/>renda, emprego e histórico de crédito"]
+    C["Condições ofertadas<br/>valor, prazo, taxa e parcela"]
+    S["Seleção da amostra<br/>elegibilidade e aceite"]
+    M1["Choques econômicos durante o contrato"]
+    F["Capacidade de pagamento durante o contrato"]
+    Y["Inadimplência após a janela de observação"]
+    M0 -->|H1| P
+    M0 -->|H2| C
+    P -->|H3| C
+    P -->|H4| F
+    M1 -->|H5| F
+    C -->|H6| F
+    F -->|H7| Y
+    P -->|H8| S
+    C -->|H9| S
+```
+
+| Hipótese | Justificativa e pressuposto a verificar | Referência |
+| --- | --- | --- |
+| H1 · Contexto na originação → perfil | Emprego e renda real dependem do mercado de trabalho e dos preços. Seriam necessárias a data da solicitação, a região e medidas compatíveis com o perfil. | [BCB, ciclos econômicos][bcb-ciclos] |
+| H2 · Contexto na originação → condições | Custo de captação e condições de oferta podem afetar a taxa e as condições ofertadas. O repasse pode variar com produto, credor e período. | [Federal Reserve, crédito sem garantia][fed-oferta] |
+| H3 · Perfil → condições | A avaliação do credor pode usar histórico, score e renda na precificação. A hipótese exige que esses atributos precedam a oferta. | [Federal Reserve, precificação][fed-preco] |
+| H4 · Perfil → capacidade de pagamento | Renda disponível e compromissos prévios na solicitação podem influenciar a folga financeira posterior. Seria preciso acompanhar mudanças de renda e de dívidas. | [BCB, comprometimento de renda][bcb-renda] |
+| H5 · Choques durante o contrato → capacidade de pagamento | Desemprego e perda de renda real podem reduzir a renda disponível durante o contrato. A análise exigiria datas e exposição aos choques após a originação. | [Boston Fed, desemprego e inadimplência][fed-choques] |
+| H6 · Condições → capacidade de pagamento | Taxa, valor e prazo afetam o serviço da dívida e a renda disponível. A análise pressupõe conhecer os termos contratados e a evolução das parcelas. | [BCB, comprometimento de renda][bcb-renda] |
+| H7 · Capacidade de pagamento → inadimplência | Menor folga financeira pode aumentar o risco de atraso. É preciso observar a janela contratual, distinguir atraso de não pagamento integral e confirmar o significado do rótulo. | [Ganong e Noel, liquidez e inadimplência][aer-liquidez] |
+| H8 · Perfil → seleção | Critérios de elegibilidade podem filtrar perfis antes da contratação. É preciso conhecer as regras de inclusão e ter dados de quem solicitou e ficou fora. | [Estudo de crédito ao consumidor, seleção][fed-selecao] |
+| H9 · Condições → seleção | Taxa e prazo ofertados podem influenciar o aceite. É preciso distinguir oferta, aceite, contratação e inclusão no CSV. | [Estudo de crédito ao consumidor, seleção][fed-selecao] |
+
+As referências vêm de outras carteiras e sustentam a formulação das hipóteses. Antes de qualquer
+análise causal, especialistas de Crédito, Economia e Privacidade devem revisar as arestas, a ordem
+temporal, o desfecho e a seleção. Política do credor, região, produto, patrimônio, despesas e
+endividamento prévio podem confundir relações entre condições e pagamento. Uma amostra restrita a
+contratos aceitos ou com rótulos já disponíveis pode distorcer associações e limitar a aplicação
+das métricas à população de solicitantes.
+
+O CSV carece de datas, fatores macroeconômicos observados, histórico de aprovação e renovação,
+e uma janela de maturação verificável. A origem e a representatividade da amostra estão pendentes.
+O holdout aleatório mede desempenho nessa amostra e o uso futuro exige validação temporal com
+desfechos maduros. Campos gerados na precificação ou atualizados após a contratação podem introduzir
+leakage. A exclusão de atributos demográficos reduz a exposição direta, enquanto renda, emprego e
+histórico de crédito podem funcionar como proxies. Uma auditoria de equidade exige protocolo,
+acesso e critérios aprovados para comparar cobertura, erros e calibração por grupo.
+
+Os períodos T0/T1/T2 são cenários sintéticos baseados nas mesmas linhas do holdout. Data Drift
+altera renda nominal e a fração de linhas com `Unemployed`, preservando os rótulos. Essa fração
+descreve o lote simulado. Concept Drift altera rótulos e preserva os atributos e a distribuição
+dos scores. As comparações mostram a resposta do monitoramento a mudanças programadas. O CSV e
+as simulações são insuficientes para estimar efeitos causais, comprovar degradação real ou
+justificar decisões sobre solicitantes.
+
+[bcb-ciclos]: https://www.bcb.gov.br/content/ri/relatorioinflacao/201109/RELINF201109-ri201109b7p.pdf
+[bcb-renda]: https://www.bcb.gov.br/content/publicacoes/ref/202610/RELESTAB202610-refPub.pdf#page=72
+[fed-oferta]: https://www.federalreserve.gov/econres/feds/lending-standards-and-borrowing-premia-in-unsecured-credit-markets.htm
+[fed-preco]: https://www.federalreserve.gov/econres/notes/feds-notes/examining-the-relationship-between-loan-pricing-and-credit-risk-20250924.html
+[fed-choques]: https://www.bostonfed.org/home/publications/research-department-working-paper/2015/cant-pay-or-wont-pay-unemployment-negative-equity-and-strategic-default.aspx
+[aer-liquidez]: https://www.aeaweb.org/articles?id=10.1257/aer.20181243
+[fed-selecao]: https://www.federalreserve.gov/newsevents/conferences/adverse-selection-on-maturity.pdf
