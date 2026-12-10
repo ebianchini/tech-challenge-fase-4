@@ -5,7 +5,6 @@ import os
 import socket
 import subprocess
 import time
-from http.client import RemoteDisconnected
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 from uuid import uuid4
@@ -25,6 +24,19 @@ def get(url: str) -> tuple[int, bytes]:
             return response.status, response.read()
     except HTTPError as error:
         return error.code, error.read()
+
+
+def wait_for_liveness(base_url: str, timeout: float = 45) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            status, body = get(f"{base_url}/health/live")
+            if status == 200 and json.loads(body) == {"status": "ok"}:
+                return
+        except (ConnectionError, TimeoutError, URLError, json.JSONDecodeError):
+            pass
+        time.sleep(1)
+    raise RuntimeError("API image did not become live")
 
 
 def main() -> None:
@@ -48,16 +60,7 @@ def main() -> None:
         text=True,
     )
     try:
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            try:
-                status, body = get(f"{base_url}/health/live")
-                if status == 200 and json.loads(body) == {"status": "ok"}:
-                    break
-            except (RemoteDisconnected, TimeoutError, URLError, json.JSONDecodeError):
-                time.sleep(1)
-        else:
-            raise RuntimeError("API image did not become live")
+        wait_for_liveness(base_url)
 
         readiness_status, readiness_body = get(f"{base_url}/health/ready")
         if readiness_status != 503 or json.loads(readiness_body) != {"code": "MODEL_UNAVAILABLE"}:
