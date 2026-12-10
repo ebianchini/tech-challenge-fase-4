@@ -29,6 +29,8 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | No
         "splits.json",
         "fit/models.json",
         "fit/pipelines.zip",
+        "fit/onnx/manifest.json",
+        f"fit/onnx/{manifest['onnx']['model_file']}",
         "evaluation.json",
     ]
     metrics = {
@@ -43,6 +45,7 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | No
             {
                 "execution": run.execution,
                 "models": models,
+                "onnx_model_version": manifest["onnx"]["model_version"],
                 "split_sha256": manifest["split_sha256"],
                 "metrics": metrics,
                 "drift": False,
@@ -85,6 +88,7 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | No
                     "training_source_sha256": run.lineage["code"]["training_source_sha256"],
                     "git_commit": run.lineage["git_commit"] or "unavailable",
                     "model_fingerprint": models["logistic"],
+                    "onnx_model_version": manifest["onnx"]["model_version"],
                     "model_registry_status": "exploratory_only_gates_pending",
                 },
             )
@@ -114,6 +118,7 @@ def publish(run: PipelineRun, tracking_uri: str | None, *, drift: "DriftRun | No
             "mlflow_run_id": run_id,
             "publication_key": key,
             "models": models,
+            "onnx_model": manifest["onnx"],
             "split_sha256": manifest["split_sha256"],
         }
         run.save("publication.json", receipt)

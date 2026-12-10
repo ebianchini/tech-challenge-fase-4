@@ -20,9 +20,9 @@ o uso a demonstracao controlada ate a verificacao e aprovacao apropriadas. O dat
 com DVC, nao como conteudo Git. Nenhum remote DVC foi configurado porque o destino AWS e as
 credenciais ainda dependem de decisao.
 
-A API oferece health checks e métricas operacionais. A readiness retorna 503 enquanto o modelo
-servido estiver indisponível. A execução dos smoke tests em contêineres depende de um Docker
-Engine com suporte a contêineres Linux.
+A API oferece scoring em lote pelo baseline ONNX, health checks e métricas operacionais. Sem um
+artefato ONNX configurado e validado, readiness retorna 503 e scoring é bloqueado. O score é
+exploratório e não aprova nem recusa crédito.
 
 ## Requisitos locais
 
@@ -91,6 +91,12 @@ métricas é `loan_paid_back=0` e o limiar 0,5 é usado para diagnóstico offlin
 limita a avaliação a partições aleatórias. O Model Registry fica sujeito aos gates e às aprovações
 previstos no SDD.
 
+O estágio `fit` também exporta o pipeline logístico para `fit/onnx/`, com nome imutável baseado no
+SHA-256 e `manifest.json`. O gate compara probabilidades com tolerância absoluta máxima de `1e-5`
+e exige igualdade exata das classes, incluindo exemplos com categorias não vistas. A tolerância e
+o resultado da equivalência ficam versionados nos parâmetros e no manifesto; uma falha impede a
+publicação downstream.
+
 ### Disponibilidade temporal das features
 
 | Campos | Quando precisariam estar disponíveis | Uso no baseline |
@@ -120,7 +126,7 @@ $env:MLFLOW_TRACKING_URI = 'http://127.0.0.1:5000'
 do run. A avaliação e a publicação conferem o hash das posições do split usado no treino.
 `fit/pipelines.zip` contém os dois pipelines serializados, identificados pelos hashes de
 `fit/models.json`. Use os pipelines serializados apenas a partir do diretório de artefatos
-confiável do projeto.
+confiável do projeto. O run também publica o modelo ONNX e seu manifesto de compatibilidade.
 
 A DAG `credit_risk_pipeline` é manual. Inicie os serviços com o comando abaixo e dispare a DAG na
 interface do Airflow.
@@ -203,6 +209,38 @@ Interfaces locais:
 
 O usuario/senha temporarios do Airflow standalone sao gerados pelo servico; consulte
 `docker compose logs airflow`. As portas publicadas estao limitadas a `127.0.0.1`.
+
+### API de scoring e artefato ONNX
+
+O endpoint `POST /v1/credit-risk/score` recebe de 1 a 32 aplicações com `contract_version: "1.0"`
+e exatamente as 13 features do baseline: `annual_income`, `monthly_income`,
+`debt_to_income_ratio`, `credit_score`, `loan_amount`, `loan_term`, `num_of_open_accounts`,
+`total_credit_limit`, `delinquency_history`, `public_records`, `num_of_delinquencies`,
+`employment_status` e `loan_purpose`. Categorias não vistas são aceitas pelo contrato e ignoradas
+pelo encoder. Campos extras, campos ausentes, números não finitos, tipos incorretos, categorias
+vazias e lotes fora do limite são rejeitados com `422 INVALID_INPUT_SCHEMA`, sem ecoar detalhes do
+payload.
+
+A resposta contém `default_probability`, `repayment_probability`, `model_version` e IDs técnicos
+de resposta; não contém decisão de crédito nem classe decisória. `503 MODEL_UNAVAILABLE` indica
+que o artefato não foi configurado ou não passou pela validação de integridade/contrato.
+`500 INFERENCE_FAILED` é sanitizado e não inclui dados ou detalhes internos.
+
+Para servir o artefato local produzido pelo `fit`, configure os caminhos exatos do modelo e
+manifesto antes de iniciar a API. O nome imutável do modelo está em `manifest.json`:
+
+```powershell
+$manifest = Get-Content reports/stage1/fit/onnx/manifest.json | ConvertFrom-Json
+$env:CREDIT_RISK_MODEL_PATH = "reports/stage1/fit/onnx/$($manifest.model_file)"
+$env:CREDIT_RISK_MODEL_MANIFEST_PATH = "reports/stage1/fit/onnx/manifest.json"
+just api
+```
+
+Sem essas variáveis, a API continua ativa para health/metrics, mantém readiness indisponível e
+bloqueia scoring. Não monte o dataset ou credenciais na imagem Docker. `just api-image-smoke`
+constrói a imagem e verifica liveness, readiness esperada sem modelo, métricas e execução como
+UID não privilegiado `10001`. O deploy AWS e a configuração de volumes/segredos permanecem
+pendentes de infraestrutura e hosting aprovados.
 
 ## Etapa 3 — Observabilidade de pipelines e modelos
 
@@ -321,12 +359,13 @@ dados, credenciais e `.env` fora do Git.
 
 ### Finalidade e condição de liberação
 
-O protótipo serve para demonstrar validação de qualidade, treinamento de um baseline e detecção
-de mudanças simuladas em ambiente controlado. Use fixtures sintéticos em testes e no CI. O score
-exploratório fica restrito à avaliação offline. Qualquer uso para aprovar, recusar ou precificar
-crédito, processar dados reais de solicitantes ou iniciar um piloto depende de liberação formal
-do controlador. A API atual oferece health checks e métricas, e o baseline fica no MLflow
-Tracking em caráter exploratório, sem promoção para serving.
+O protótipo demonstra validação de qualidade, treinamento de um baseline e detecção de mudanças
+simuladas em ambiente controlado. Use fixtures sintéticos em testes e no CI. A inferência local da
+API e o score permanecem exploratórios e não autorizam decisões reais. Qualquer uso para aprovar,
+recusar ou precificar crédito, processar dados reais de solicitantes ou iniciar um piloto depende
+de liberação formal do controlador. A API implementa inferência ONNX para o contrato do baseline,
+mas só fica pronta quando recebe um artefato validado; isso não promove o modelo nem libera uso
+real. O baseline permanece no MLflow Tracking em caráter exploratório.
 
 **Base legal, jurisdição, responsáveis e prazos de retenção estão pendentes de aprovação.** Antes
 da liberação, o controlador deve validar com a assessoria jurídica a origem, licença e permissão

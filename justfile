@@ -21,6 +21,10 @@ format:
 api:
     uv run uvicorn credit_risk.api.app:app --host 0.0.0.0 --no-access-log --reload
 
+api-image-smoke:
+    docker build --tag credit-risk-api:local .
+    uv run --no-default-groups --locked python scripts/smoke_api_container.py
+
 exporter:
     uv run python -m credit_risk.monitoring.exporter --host 0.0.0.0
 

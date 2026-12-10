@@ -19,6 +19,7 @@ ROUTES = frozenset(
         "/health/live",
         "/health/ready",
         "/metrics",
+        "/v1/credit-risk/score",
         "/docs",
         "/docs/oauth2-redirect",
         "/openapi.json",
@@ -28,7 +29,7 @@ ROUTES = frozenset(
 STATUSES = {status.value for status in HTTPStatus}
 
 
-def emit_http(method: str, route: str, status: str, duration: float) -> None:
+def emit_http(method: str, route: str, status: str, duration: float, model_version: str) -> None:
     line = json.dumps(
         {
             "event": "http_request",
@@ -37,7 +38,7 @@ def emit_http(method: str, route: str, status: str, duration: float) -> None:
             "route": route,
             "status": status,
             "duration_seconds": round(duration, 6),
-            "model_version": "unavailable",
+            "model_version": model_version,
         },
         separators=(",", ":"),
     )
@@ -65,7 +66,8 @@ async def observe_http(request: Request, call_next):
     method = request.method if request.method in METHODS else "OTHER"
     status = str(response.status_code) if response.status_code in STATUSES else "other"
     elapsed = perf_counter() - start
+    model_version = getattr(request.app.state, "model_version", None) or "unavailable"
     http_requests.labels(method, route, status).inc()
     http_duration.labels(method, route).observe(elapsed)
-    emit_http(method, route, status, elapsed)
+    emit_http(method, route, status, elapsed, model_version)
     return response

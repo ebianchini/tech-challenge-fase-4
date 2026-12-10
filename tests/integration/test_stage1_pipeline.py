@@ -4,8 +4,11 @@ from zipfile import ZipFile
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from mlflow import MlflowClient
 
+from credit_risk.api.app import create_app
+from credit_risk.infrastructure.onnx_model import OnnxRiskModel
 from credit_risk.training import tracking
 from credit_risk.training.artifacts import PipelineError, read_json, sha256
 from credit_risk.training.baseline import predict_default
@@ -62,11 +65,13 @@ def test_baseline_and_mlflow_retry_then_invalid_run_preserves_artifacts(
         == evaluation["results"]["test"]["logistic"]["metrics"]["pr_auc"]
     )
     assert record.data.tags["model_registry_status"] == "exploratory_only_gates_pending"
+    assert record.data.tags["onnx_model_version"] == receipt["onnx_model"]["model_version"]
     assert record.data.tags["split_sha256"] == receipt["split_sha256"]
     assert evaluation["split_sha256"] == receipt["split_sha256"]
     assert {artifact.path for artifact in client.list_artifacts(record.info.run_id, "fit")} == {
         "fit/models.json",
         "fit/pipelines.zip",
+        "fit/onnx",
     }
     experiment_id = record.info.experiment_id
     assert tracking.publish(run, None) == record.info.run_id
@@ -93,7 +98,9 @@ def test_baseline_and_mlflow_retry_then_invalid_run_preserves_artifacts(
     assert len(client.search_runs([experiment_id])) == 1
 
 
-def test_baseline_bundle_and_evaluation_require_the_original_split(synthetic_loans, tmp_path):
+def test_baseline_bundle_and_evaluation_require_the_original_split(
+    synthetic_loans, tmp_path, monkeypatch
+):
     run = PipelineRun(synthetic_loans, tmp_path / "results", Path("params.json"))
     run.validate()
     run.profile_data()
@@ -111,6 +118,47 @@ def test_baseline_bundle_and_evaluation_require_the_original_split(synthetic_loa
     # Refitting the same training rows yields the same model, but the evaluation is stale.
     run.fit()
     manifest, _ = run.model_bundle()
+    onnx_manifest = read_json(run.output / "fit/onnx/manifest.json")
+    onnx_model = OnnxRiskModel.load(
+        run.output / "fit/onnx" / onnx_manifest["model_file"],
+        run.output / "fit/onnx/manifest.json",
+    )
+    validation_features = run.partitions()["validation"][list(FEATURES)]
+    expected_probabilities = run.models()["logistic"].predict_proba(validation_features)[:, 0]
+    actual_probabilities, actual_classes = onnx_model.predict(
+        validation_features.to_dict(orient="records")
+    )
+    assert np.allclose(expected_probabilities, actual_probabilities, rtol=0, atol=1e-5)
+    assert np.array_equal(
+        run.models()["logistic"].predict(validation_features),
+        actual_classes,
+    )
+    assert onnx_manifest["equivalence"]["includes_unseen_categories"] is True
+    monkeypatch.setenv(
+        "CREDIT_RISK_MODEL_PATH",
+        str(run.output / "fit/onnx" / onnx_manifest["model_file"]),
+    )
+    monkeypatch.setenv(
+        "CREDIT_RISK_MODEL_MANIFEST_PATH",
+        str(run.output / "fit/onnx/manifest.json"),
+    )
+    with TestClient(create_app()) as client:
+        assert client.get("/health/ready").status_code == 200
+        api_response = client.post(
+            "/v1/credit-risk/score",
+            json={
+                "contract_version": "1.0",
+                "applications": [
+                    {
+                        "features": json.loads(
+                            validation_features.head(1).to_json(orient="records")
+                        )[0]
+                    }
+                ],
+            },
+        )
+    assert api_response.status_code == 200
+    assert api_response.json()["model_version"] == onnx_model.model_version
     assert manifest["models"] == run.load("evaluation.json")["models"]
     with pytest.raises(PipelineError, match="Evaluation belongs to a different split"):
         tracking.publish(run, None)

@@ -75,17 +75,27 @@ def load_params(path: Path) -> dict:
         "seed",
         "evaluation_threshold",
         "logistic_max_iter",
+        "onnx_probability_atol",
     }:
-        raise PipelineError("Expected seed, evaluation_threshold and logistic_max_iter parameters")
+        raise PipelineError(
+            "Expected seed, evaluation_threshold, logistic_max_iter and onnx_probability_atol"
+        )
     seed = params["seed"]
     threshold = params["evaluation_threshold"]
     max_iter = params["logistic_max_iter"]
+    onnx_probability_atol = params["onnx_probability_atol"]
     if type(seed) is not int or not 0 <= seed < 2**32:
         raise PipelineError("seed must be an unsigned 32-bit integer")
     if type(threshold) not in (int, float) or not 0 < threshold < 1 or not math.isfinite(threshold):
         raise PipelineError("evaluation_threshold must be a finite number in (0, 1)")
     if type(max_iter) is not int or max_iter < 1:
         raise PipelineError("logistic_max_iter must be a positive integer")
+    if (
+        type(onnx_probability_atol) not in (int, float)
+        or not math.isfinite(onnx_probability_atol)
+        or onnx_probability_atol <= 0
+    ):
+        raise PipelineError("onnx_probability_atol must be finite and positive")
     return params
 
 
@@ -118,7 +128,16 @@ def code_identity() -> dict:
         "architecture": platform.machine(),
         "packages": {
             package: version(package)
-            for package in ("pandera", "pandas", "numpy", "scikit-learn", "mlflow", "evidently")
+            for package in (
+                "pandera",
+                "pandas",
+                "numpy",
+                "scikit-learn",
+                "mlflow",
+                "evidently",
+                "skl2onnx",
+                "onnxruntime",
+            )
         },
     }
 
@@ -216,13 +235,22 @@ class PipelineRun:
         return sha256(json_bytes(self.load("splits.json")["positions"]))
 
     def fit(self) -> None:
+        from credit_risk.training.onnx_export import export_logistic_onnx
+
         split_fingerprint = self._split_fingerprint()
-        train = self.partitions()["train"]
+        partitions = self.partitions()
+        train = partitions["train"]
         models = fit_models(
             train[list(FEATURES)],
             train[TARGET],
             self.params["seed"],
             self.params["logistic_max_iter"],
+        )
+        onnx_manifest = export_logistic_onnx(
+            models["logistic"],
+            partitions["validation"][list(FEATURES)],
+            self.output / "fit/onnx",
+            self.params["onnx_probability_atol"],
         )
         fingerprints = {}
         bundle = io.BytesIO()
@@ -239,6 +267,14 @@ class PipelineRun:
                 "models": fingerprints,
                 "split_sha256": split_fingerprint,
                 "bundle_sha256": sha256(bundle.getvalue()),
+                "onnx": {
+                    "model_version": onnx_manifest["model_version"],
+                    "model_file": onnx_manifest["model_file"],
+                    "manifest_sha256": sha256(
+                        (self.output / "fit/onnx/manifest.json").read_bytes()
+                    ),
+                    "probability_atol": self.params["onnx_probability_atol"],
+                },
                 "classifiers": {
                     name: model.named_steps["classifier"].get_params(deep=False)
                     for name, model in models.items()
@@ -257,6 +293,18 @@ class PipelineRun:
         bundle = (self.output / "fit/pipelines.zip").read_bytes()
         if sha256(bundle) != manifest["bundle_sha256"]:
             raise PipelineError("Model bundle fingerprint mismatch")
+        onnx_manifest_path = self.output / "fit/onnx/manifest.json"
+        try:
+            onnx_manifest = read_json(onnx_manifest_path)
+            onnx_model = (self.output / "fit/onnx" / onnx_manifest["model_file"]).read_bytes()
+        except (OSError, KeyError, TypeError, ValueError):
+            raise PipelineError("ONNX model artifacts are incomplete") from None
+        if (
+            sha256(onnx_manifest_path.read_bytes()) != manifest["onnx"]["manifest_sha256"]
+            or onnx_manifest["model_version"] != manifest["onnx"]["model_version"]
+            or sha256(onnx_model) != manifest["onnx"]["model_version"]
+        ):
+            raise PipelineError("ONNX model artifact fingerprint mismatch")
         return manifest, bundle
 
     def models(self) -> dict:
