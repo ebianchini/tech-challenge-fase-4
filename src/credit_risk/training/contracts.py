@@ -8,7 +8,13 @@ import numpy as np
 import pandas as pd
 import pandera.pandas as pa
 
-CONTRACT_VERSION = "1.0"
+from credit_risk.domain.features import (
+    CATEGORICAL_FEATURES,
+    CONTRACT_VERSION,
+    FEATURES,
+    NUMERIC_FEATURES,
+)
+
 TARGET = "loan_paid_back"
 INTEGER = pd.Int64Dtype()
 CATEGORY = pd.StringDtype()
@@ -30,22 +36,6 @@ CATEGORY_DOMAINS = {
     ),
     "grade_subgrade": tuple(f"{grade}{level}" for grade in "ABCDEF" for level in range(1, 6)),
 }
-
-NUMERIC_FEATURES = (
-    "annual_income",
-    "monthly_income",
-    "debt_to_income_ratio",
-    "credit_score",
-    "loan_amount",
-    "loan_term",
-    "num_of_open_accounts",
-    "total_credit_limit",
-    "delinquency_history",
-    "public_records",
-    "num_of_delinquencies",
-)
-CATEGORICAL_FEATURES = ("employment_status", "loan_purpose")
-FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 
 
 def finite(*checks: pa.Check) -> pa.Column:

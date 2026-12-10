@@ -71,6 +71,12 @@ jobs:
         run: |
           cp tests/fixtures/loans_invalid.csv data/raw/ci-loans.csv
           uv run --no-default-groups --locked python scripts/smoke_observability.py --invalid-airflow-run
+      - name: Build and smoke-test the API image
+        env:
+          CREDIT_RISK_API_IMAGE: credit-risk-api:ci
+        run: |
+          docker build --tag credit-risk-api:ci .
+          uv run --no-default-groups --locked python scripts/smoke_api_container.py
       - name: Service status on failure
         if: failure()
         run: docker compose --profile linux-metrics ps --all

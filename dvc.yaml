@@ -29,6 +29,8 @@ stages:
           persist: true
       - reports/stage1/fit/pipelines.zip:
           persist: true
+      - reports/stage1/fit/onnx:
+          persist: true
   evaluate:
     cmd: python -m credit_risk.training.cli evaluate-baseline
     deps:
