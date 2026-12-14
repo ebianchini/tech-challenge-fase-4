@@ -52,6 +52,9 @@ publish-drift:
 dvc-status:
     uv run --group training dvc status
 
+dvc-push:
+    uv run --group training dvc push
+
 services-up:
     docker compose up --build --wait
 

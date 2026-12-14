@@ -6,9 +6,9 @@
   "paired_resamples": 1999,
   "exploratory_alpha": 0.05,
   "operational_thresholds": {
-    "review_reference": null,
-    "psi_minimum": null,
-    "adjusted_p_maximum": null,
-    "pr_auc_drop_minimum": null
+    "review_reference": "Academic synthetic demo; provisional review signals, not production-approved",
+    "psi_minimum": 0.1,
+    "adjusted_p_maximum": 0.05,
+    "pr_auc_drop_minimum": 0.05
   }
 }

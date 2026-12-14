@@ -1,2 +1,5 @@
 [core]
     analytics = false
+    remote = local
+['remote "local"']
+    url = ../../dvc-storage/credit-risk
