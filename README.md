@@ -13,12 +13,14 @@ métricas da API e dos jobs batch no Prometheus, logs sanitizados no Loki e pain
 A Etapa 4 documenta o tratamento de dados, os controles de privacidade e as hipóteses causais
 do protótipo.
 
-O CSV esta em `data/raw/loan_dataset_20000.csv`; segundo informacao do responsavel pelo projeto, a
-origem e o Kaggle. A pagina/autoria exata, licenca, representatividade e permissao de uso ainda nao
-foram verificadas. A origem informada nao constitui comprovacao de licenca ou autorizacao; limitar
-o uso a demonstracao controlada ate a verificacao e aprovacao apropriadas. O dataset e versionado
-com DVC, nao como conteudo Git. Nenhum remote DVC foi configurado porque o destino AWS e as
-credenciais ainda dependem de decisao.
+O CSV `data/raw/loan_dataset_20000.csv` corresponde ao arquivo de mesmo nome da versao 2 da pagina
+Kaggle [Loan Prediction Dataset 2025](https://www.kaggle.com/datasets/nabihazahid/loan-prediction-dataset-2025/data),
+publicada por Nabiha Zahid. O metadata da versao descreve o conjunto como sintetico e declara a
+licenca Apache 2.0. O arquivo baixado dessa versao e o arquivo local tem tamanho de 2.611.038 bytes
+e SHA-256 identico: `8a9579d43c4fd310a1260c0e7955bf3562d6983285de79da196189271f95da77`.
+Essa correspondencia comprova a identidade da copia verificada, nao a representatividade do
+dataset nem sua adequacao para decisao real de credito. Preserve atribuicao e termos da licenca
+Apache 2.0 ao redistribuir o dataset ou derivados. O CSV e versionado com DVC, nao como conteudo Git.
 
 A API oferece scoring em lote pelo baseline ONNX, health checks e métricas operacionais. Sem um
 artefato ONNX configurado e validado, readiness retorna 503 e scoring é bloqueado. O score é
@@ -195,9 +197,15 @@ os resultados medem o efeito do experimento sobre a amostra disponível.
 [Testes por permutação](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.permutation_test.html) ·
 [Correções para comparações múltiplas](https://www.statsmodels.org/stable/generated/statsmodels.stats.multitest.multipletests.html)
 
-Os limites operacionais de PSI, p ajustado e queda de PR-AUC em `drift.json` permanecem nulos
-até revisão das áreas responsáveis. A configuração exige valores completos e uma referência de
-revisão para avaliar esses limites offline. A publicação gera relatórios e métricas agregadas.
+Para esta demonstracao sintetica, `drift.json` usa limites provisórios de revisao: PSI mínimo `0.10`,
+p-valor ajustado máximo `0.05` após Holm e queda absoluta mínima de PR-AUC `0.05`. Eles geram
+sinais para análise dos cenários, não decisões automáticas nem limites aprovados para produção.
+Rever os valores contra os resultados T0/T1/T2 e manter aprovação de Crédito/Risco pendente para
+qualquer uso real.
+Na execução atual, o relatório Data Drift de T2 mostra p ajustado de Holm de aproximadamente
+`0.0089` para renda, mas PSI de `0.0115`, abaixo do corte didático `0.10`. Portanto, o teste
+estatístico evidencia a mudança, enquanto o sinal operacional provisório não marca renda; os
+relatórios devem ser interpretados em conjunto, sem tratar esse corte como verdade universal.
 
 Interfaces locais:
 
@@ -266,6 +274,9 @@ O Compose inicia os serviços de apoio. Execute os comandos DVC/`just` separadam
 DAG manualmente pelo Airflow. O Prometheus coleta `/metrics` diretamente da API e do exporter.
 Os destinos padrão são `host.docker.internal:8000` e `host.docker.internal:9100`. Configure
 `CREDIT_RISK_API_TARGET` e `CREDIT_RISK_EXPORTER_TARGET` na `.env` para alterar os destinos.
+Por padrão, Airflow grava eventos batch em `/var/log/credit-risk/batch`, que corresponde a
+`logs/batch` no host. Para isolar um smoke ou execução local, defina `CREDIT_RISK_EVENTS_DIR` para
+a pasta no host e `CREDIT_RISK_AIRFLOW_EVENTS_DIR` para a pasta correspondente dentro do container.
 As portas publicadas pelo Compose se limitam a `127.0.0.1`. Em Linux, configure `AIRFLOW_UID`
 com o UID do usuário que possui o diretório `logs/` quando usar o Airflow com volume bind.
 [Rede no Docker Desktop](https://docs.docker.com/desktop/features/networking/networking-how-tos) ·
@@ -346,14 +357,19 @@ provisionado. [Coleta Prometheus com ADOT](https://docs.aws.amazon.com/prometheu
 
 Use `just dvc-status` para verificar o estado local dos dados. Se o CSV original estiver fora do
 workspace, copie-o para `data/raw/loan_dataset_20000.csv` e confira o MD5
-`8e59d5aab11b1bdd63d603c49bf3d557`. Reponha o objeto no cache local com o comando abaixo.
+`8e59d5aab11b1bdd63d603c49bf3d557` e o SHA-256
+`8a9579d43c4fd310a1260c0e7955bf3562d6983285de79da196189271f95da77`. Reponha o objeto no cache
+local com o comando abaixo.
 
 ```powershell
 uv run --group training dvc commit data/raw/loan_dataset_20000.csv.dvc
 ```
 
-O destino remoto, os acessos e a retenção dependem da decisão de armazenamento AWS. Mantenha
-dados, credenciais e `.env` fora do Git.
+O remote DVC padrao desta copia e um diretorio local relativo fora do repositorio:
+`../dvc-storage/credit-risk`. Ele facilita reproduzir `dvc push`/`dvc pull` na mesma maquina, mas
+nao e remoto compartilhado, backup externo nem armazenamento AWS. Use `just dvc-push` para enviar
+os objetos ao remote local. Mantenha dados, credenciais e `.env` fora do Git; a configuracao de
+remote compartilhado continua pendente da decisao de armazenamento e acesso.
 
 ## Etapa 4 — Governança, privacidade e análise causal
 
@@ -380,9 +396,11 @@ liberação de uma fonte é responsabilidade de quem administra o acesso ao ambi
 
 O cabeçalho do CSV referenciado pelo DVC contém os 22 campos abaixo. A inspeção do arquivo e o
 contrato estrito permitem verificar a ausência de colunas de nome, CPF, endereço, e-mail, telefone
-e identificadores de pessoa ou de solicitação. A procedência informada é Kaggle e a cadeia de
-coleta ainda precisa ser verificada. As exclusões indicadas ocorrem na seleção de features. Os
-atributos de origem continuam no CSV e podem aparecer nas estatísticas agregadas do perfil.
+e identificadores de pessoa ou de solicitação. A procedência foi verificada contra o arquivo da
+versao 2 do Kaggle por nome, tamanho e SHA-256. A pagina descreve o conjunto como sintetico e
+declara Apache 2.0; isso nao estabelece representatividade populacional. As exclusoes indicadas
+ocorrem na selecao de features. Os atributos de origem continuam no CSV e podem aparecer nas
+estatisticas agregadas do perfil.
 [Ponteiro DVC](data/raw/loan_dataset_20000.csv.dvc) · [Contrato Pandera](src/credit_risk/training/contracts.py)
 
 | Campos | Classificação operacional | Finalidade e uso atual |
@@ -408,7 +426,7 @@ ambiente separado, criptografado e com acesso auditado. [LGPD, arts. 5º e 12](h
 
 | Fluxo e destinos | Proteção aplicada e acesso necessário |
 | --- | --- |
-| CSV e cache DVC → Pandera → treino, validação e holdout | O Git guarda o ponteiro DVC. O CSV e o cache ficam no ambiente de trabalho, sem remote DVC configurado. O contrato rejeita colunas extras e comunica falhas por regra e contagem. O treino usa 13 features e o alvo, e o preprocessamento é ajustado apenas no treino. Reserve o acesso à fonte e ao cache para quem executa ou audita o pipeline. |
+| CSV e cache DVC → Pandera → treino, validação e holdout | O Git guarda o ponteiro DVC. O CSV e o cache ficam no ambiente de trabalho; o remote DVC local em `../dvc-storage/credit-risk` não é compartilhado nem constitui backup externo. O contrato rejeita colunas extras e comunica falhas por regra e contagem. O treino usa 13 features e o alvo, e o preprocessamento é ajustado apenas no treino. Reserve o acesso à fonte e ao cache para quem executa ou audita o pipeline. |
 | Batch local ou Airflow → `reports/`, DVC e MLflow | Partições, snapshots e predições individuais são processados em memória. `splits.json` e manifestos conservam posições de linhas, e os HTML e JSON publicam resumos estatísticos, como distribuições e extremos. O MLflow armazena uma cópia dos artefatos publicados e do modelo serializado. Restrinja download e compartilhamento. Antes de divulgar resumos, revise recortes pequenos, extremos e vínculos com a fonte. |
 | API e batch → JSONL → Alloy/Loki e exporter/Prometheus → Grafana | A telemetria estruturada da aplicação usa rotas conhecidas, estados, contagens e durações, sem corpo HTTP, query, credenciais, features nem scores individuais. Alloy encaminha uma versão reduzida à severidade para os logs nativos de tarefas Airflow. Os logs originais de tarefa permanecem no volume do Airflow e exigem acesso restrito. Perfis do Grafana para operação precisam apenas de painéis e logs sanitizados. |
 | Transporte previsto na AWS | O transporte opcional para S3 foi implementado para resumos batch sanitizados. Permissões por prefixo, coleta ADOT e encaminhamento para CloudWatch dependem da implantação. A implantação deve separar acessos a telemetria, dados, modelos e administração. |

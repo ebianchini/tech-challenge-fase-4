@@ -49,7 +49,14 @@ def test_selection_depends_on_seed_and_is_nested() -> None:
 def test_operational_thresholds_require_review(tmp_path) -> None:
     config = load_config(CONFIG)
     updated = tmp_path / "drift.json"
-    config["operational_thresholds"]["psi_minimum"] = 0.1
+    config["operational_thresholds"].update(
+        {
+            "review_reference": None,
+            "psi_minimum": 0.1,
+            "adjusted_p_maximum": None,
+            "pr_auc_drop_minimum": None,
+        }
+    )
     write_json(updated, config)
     with pytest.raises(PipelineError, match="review reference"):
         load_config(updated)

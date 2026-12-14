@@ -39,6 +39,7 @@ jobs:
     env:
       GRAFANA_ADMIN_USER: smoke-admin
       CREDIT_RISK_EVENTS_DIR: logs/batch
+      CREDIT_RISK_AIRFLOW_EVENTS_DIR: /var/log/credit-risk/batch
       CREDIT_RISK_EXPORTER_STATE: logs/exporter/ci.sqlite3
       CREDIT_RISK_SOURCE: /opt/credit-risk/data/raw/ci-loans.csv
       CREDIT_RISK_TASK_RETRIES: "0"

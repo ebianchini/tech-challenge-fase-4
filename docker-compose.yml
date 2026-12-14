@@ -130,7 +130,7 @@ services:
       AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       MLFLOW_TRACKING_URI: http://mlflow:5000
-      CREDIT_RISK_EVENTS_DIR: /var/log/credit-risk/batch
+      CREDIT_RISK_EVENTS_DIR: ${CREDIT_RISK_AIRFLOW_EVENTS_DIR:-/var/log/credit-risk/batch}
       CREDIT_RISK_SOURCE: ${CREDIT_RISK_SOURCE:-data/raw/loan_dataset_20000.csv}
       CREDIT_RISK_TASK_RETRIES: ${CREDIT_RISK_TASK_RETRIES:-1}
       CREDIT_RISK_TASK_TIMEOUT_MINUTES: ${CREDIT_RISK_TASK_TIMEOUT_MINUTES:-20}
